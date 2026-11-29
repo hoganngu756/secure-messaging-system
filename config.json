@@ -3,6 +3,7 @@
     "host": "127.0.0.1",
     "port": 9000
   },
+  "keys_dir": "keys",
   "dh": {
     "p_bits": 2048,
     "g": 2

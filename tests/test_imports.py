@@ -9,6 +9,8 @@ MODULES = [
     "common.constants",
     "common.config",
     "common.encoding",
+    "common.framing",
+    "common.keys",
     "common.records",
     "common.kdf",
     "common.prng",
