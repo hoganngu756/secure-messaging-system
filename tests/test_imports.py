@@ -11,6 +11,7 @@ MODULES = [
     "common.encoding",
     "common.framing",
     "common.keys",
+    "common.messages",
     "common.records",
     "common.kdf",
     "common.prng",
