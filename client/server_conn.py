@@ -23,6 +23,7 @@ from common.framing import DeadlineSocket, recv_frame, send_frame
 from common.handshake import HandshakeError
 from common.kdf import SessionKeys
 from common.keys import validate_uid
+from common.records import RecordChannel
 
 MAX_CHALLENGE_LEN = 2 * PREFIX_LEN + NONCE_LEN + DH_VALUE_LEN
 
@@ -46,17 +47,15 @@ class ServerConnection:
         # Set by login().
         self.sock: socket.socket | None = None
         self.keys: SessionKeys | None = None
-        self.epoch = 0
-        self.send_seq = 0
-        self.recv_seq = 0
+        self.channel: RecordChannel | None = None
 
     def login(self) -> None:
         """Connect and run the login handshake (see server/login.py).
 
-        On success sets sock and keys and resets epoch, send_seq and recv_seq to
-        0. Raises HandshakeError if already connected, or if the connection or
-        any handshake step fails, including a wrong key confirmation; the socket
-        is then closed. The server is not authenticated.
+        On success sets sock, keys and channel, the record channel to the server
+        at epoch 0. Raises HandshakeError if already connected, or if the
+        connection or any handshake step fails, including a wrong key
+        confirmation; the socket is then closed. The server is not authenticated.
         """
         if self.sock is not None:
             raise HandshakeError("already logged in")
@@ -74,7 +73,11 @@ class ServerConnection:
             raise HandshakeError(f"login failed: {type(error).__name__}: {error}") from error
         self.sock = sock
         self.keys = keys
-        self.epoch = self.send_seq = self.recv_seq = 0
+        self.channel = RecordChannel(
+            sock,
+            send_keys=(keys.enc_a2b, keys.mac_a2b),
+            recv_keys=(keys.enc_b2a, keys.mac_b2a),
+        )
 
     def _exchange(self, sock: socket.socket, timeout: float) -> SessionKeys:
         """Run the client side of the handshake on a connected socket."""

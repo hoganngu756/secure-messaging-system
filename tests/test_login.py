@@ -27,7 +27,7 @@ from common.encoding import pack_fields, unpack_fields
 from common.framing import recv_frame, send_frame
 from common.handshake import HandshakeError
 from common.keys import KeyLoadError, load_private_key, load_public_key, validate_uid
-from common.records import open_record, seal
+from common.records import RecordChannel, seal
 from server import login
 from server.login import handle_login
 from server.state import StateTable
@@ -265,18 +265,22 @@ def test_happy_path(listener, table, config, private_keys):
     with conn, client.sock:
         assert uid == "alice"
         assert client.keys == server_keys
-        assert (client.epoch, client.send_seq, client.recv_seq) == (0, 0, 0)
+        channel = client.channel
+        assert (channel.epoch, channel.send_seq, channel.recv_seq) == (0, 0, 0)
         assert table.state_of("alice") is ServerState.IDLE
         assert conn.gettimeout() is None
 
-        up = seal(client.keys.enc_a2b, client.keys.mac_a2b, MsgType.LIST, 0, 0, b"up")
-        assert open_record(server_keys.enc_a2b, server_keys.mac_a2b, up, 0, 0) == (
-            MsgType.LIST, b"up",
+        server_channel = RecordChannel(
+            conn,
+            send_keys=(server_keys.enc_b2a, server_keys.mac_b2a),
+            recv_keys=(server_keys.enc_a2b, server_keys.mac_a2b),
         )
-        down = seal(server_keys.enc_b2a, server_keys.mac_b2a, MsgType.LIST, 0, 0, b"down")
-        assert open_record(client.keys.enc_b2a, client.keys.mac_b2a, down, 0, 0) == (
-            MsgType.LIST, b"down",
-        )
+        conn.settimeout(10)
+        client.sock.settimeout(10)
+        channel.send(MsgType.LIST, b"up")
+        assert server_channel.recv() == (MsgType.LIST, b"up")
+        server_channel.send(MsgType.LIST, b"down")
+        assert channel.recv() == (MsgType.LIST, b"down")
         with pytest.raises(HandshakeError, match="already logged in"):
             client.login()
 
@@ -719,7 +723,7 @@ def run_client_against(listener, config, private_keys, server_script):
         client.login()
     thread.join(timeout=10)
     assert outcome == ["client closed"]
-    assert client.sock is None and client.keys is None
+    assert client.sock is None and client.keys is None and client.channel is None
     return str(caught.value)
 
 

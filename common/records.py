@@ -5,11 +5,14 @@ Wire format, all integers big-endian:
     type (1) || epoch (4) || seq (8) || length (4) || ciphertext || tag (32)
 
 Encrypt-then-MAC with HMAC-SHA-256 over the header and ciphertext.
+Records carry their own length and are sent on a stream without further framing.
 """
 
 import hashlib
 import hmac
+import socket
 import struct
+import threading
 
 from common.constants import (
     HEADER_FORMAT,
@@ -19,6 +22,7 @@ from common.constants import (
     TAG_LEN,
     MsgType,
 )
+from common.framing import recv_exactly
 
 MAX_EPOCH = 2**32 - 1
 MAX_SEQ = 2**64 - 1
@@ -146,3 +150,78 @@ def open_record(
 
     ciphertext = authenticated[HEADER_LEN:]
     return msg_type, _xor(ciphertext, keystream(enc_key, epoch, seq, length))
+
+
+class RecordChannel:
+    """Records sent and received over a connected stream socket.
+
+    Each direction has its own (enc_key, mac_key) pair and a sequence number
+    starting at 0. One channel covers one epoch. send() and recv() are thread
+    safe and may run at the same time.
+
+    After a failure in one direction, further calls in that direction raise
+    RecordError, since the stream may be partly read or written. The caller
+    should close the socket.
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        send_keys: tuple[bytes, bytes],
+        recv_keys: tuple[bytes, bytes],
+        epoch: int = 0,
+    ) -> None:
+        for key in (*send_keys, *recv_keys):
+            _check_key(key)
+        _check_counters(epoch, 0)
+        self.sock = sock
+        self.epoch = epoch
+        self.send_seq = 0
+        self.recv_seq = 0
+        self._send_keys = send_keys
+        self._recv_keys = recv_keys
+        self._send_lock = threading.Lock()
+        self._recv_lock = threading.Lock()
+        self._send_failed = False
+        self._recv_failed = False
+
+    def send(self, msg_type: MsgType, payload: bytes) -> None:
+        """Seal and send one record.
+
+        Raises RecordError, sending nothing, if the record cannot be sealed, and
+        OSError if the socket fails. A sequence number is never used again once
+        its record has been sealed, even if sending it fails.
+        """
+        with self._send_lock:
+            if self._send_failed:
+                raise RecordError("cannot send after an earlier failure")
+            record = seal(*self._send_keys, msg_type, self.epoch, self.send_seq, payload)
+            self.send_seq += 1
+            try:
+                self.sock.sendall(record)
+            except BaseException:
+                self._send_failed = True
+                raise
+
+    def recv(self) -> tuple[MsgType, bytes]:
+        """Receive and open the next record, returning (msg_type, payload).
+
+        Raises RecordError if the record is rejected, FramingError if the
+        connection closes, and OSError (including TimeoutError) if the socket
+        fails. recv_seq advances only on success.
+        """
+        with self._recv_lock:
+            if self._recv_failed:
+                raise RecordError("cannot receive after an earlier failure")
+            try:
+                header = recv_exactly(self.sock, HEADER_LEN)
+                length = struct.unpack(HEADER_FORMAT, header)[-1]
+                if length > MAX_PAYLOAD_LEN:
+                    raise RecordError("record length exceeds the limit")
+                record = header + recv_exactly(self.sock, length + TAG_LEN)
+                result = open_record(*self._recv_keys, record, self.epoch, self.recv_seq)
+            except BaseException:
+                self._recv_failed = True
+                raise
+            self.recv_seq += 1
+            return result

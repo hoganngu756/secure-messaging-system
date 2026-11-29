@@ -1,12 +1,24 @@
 import hashlib
 import hmac
+import socket
 import struct
+import threading
+import time
 
 import pytest
 
 from common import records
 from common.constants import HEADER_FORMAT, HEADER_LEN, MAX_PAYLOAD_LEN, TAG_LEN, MsgType
-from common.records import MAX_EPOCH, MAX_SEQ, RecordError, keystream, open_record, seal
+from common.framing import FramingError, recv_exactly
+from common.records import (
+    MAX_EPOCH,
+    MAX_SEQ,
+    RecordChannel,
+    RecordError,
+    keystream,
+    open_record,
+    seal,
+)
 
 ENC_A2B = bytes([1]) * 32
 MAC_A2B = bytes([2]) * 32
@@ -190,3 +202,200 @@ def test_wrong_key_length_rejected(key):
 
 def test_header_length_constant():
     assert struct.calcsize(HEADER_FORMAT) == HEADER_LEN
+
+
+# Record channel
+
+
+A2B = (ENC_A2B, MAC_A2B)
+B2A = (ENC_B2A, MAC_B2A)
+
+
+@pytest.fixture
+def socks():
+    a, b = socket.socketpair()
+    a.settimeout(5)
+    b.settimeout(5)
+    with a, b:
+        yield a, b
+
+
+@pytest.fixture
+def channels(socks):
+    a, b = socks
+    return RecordChannel(a, A2B, B2A), RecordChannel(b, B2A, A2B)
+
+
+class ByteStream:
+    """A socket stand-in that stores sent bytes and returns them in small pieces."""
+
+    def __init__(self, data=b"", piece=7):
+        self.data = bytearray(data)
+        self.piece = piece
+
+    def sendall(self, data):
+        for start in range(0, len(data), self.piece):
+            self.data += data[start : start + self.piece]
+            time.sleep(0)  # let another thread run mid-record
+
+    def recv(self, n):
+        chunk = bytes(self.data[: min(n, self.piece)])
+        del self.data[: len(chunk)]
+        return chunk
+
+
+def receiver(stream, epoch=0):
+    return RecordChannel(stream, B2A, A2B, epoch)
+
+
+def test_channel_round_trip_in_both_directions(channels):
+    a, b = channels
+    for index in range(3):
+        payload = f"message {index}".encode()
+        a.send(MsgType.DATA, payload)
+        assert b.recv() == (MsgType.DATA, payload)
+    b.send(MsgType.CLOSE, b"")
+    assert a.recv() == (MsgType.CLOSE, b"")
+    assert (a.send_seq, a.recv_seq, b.send_seq, b.recv_seq) == (3, 1, 1, 3)
+
+
+def test_channel_separates_back_to_back_records(channels):
+    a, b = channels
+    for payload in (b"one", b"", b"three"):
+        a.send(MsgType.DATA, payload)
+    assert [b.recv()[1] for _ in range(3)] == [b"one", b"", b"three"]
+
+
+def test_channel_sends_plain_records(socks):
+    a, b = socks
+    RecordChannel(a, A2B, B2A, epoch=2).send(MsgType.DATA, b"hello")
+    expected = _seal(b"hello", epoch=2, seq=0)
+    assert recv_exactly(b, len(expected)) == expected
+
+
+def test_channel_carries_the_largest_payload(channels):
+    a, b = channels
+    payload = bytes(MAX_PAYLOAD_LEN)
+    sender = threading.Thread(target=a.send, args=(MsgType.DATA, payload), daemon=True)
+    sender.start()
+    assert b.recv() == (MsgType.DATA, payload)
+    sender.join(timeout=5)
+
+
+def test_channel_reassembles_partial_reads():
+    stream = ByteStream(_seal(b"x" * 100) + _seal(b"y", seq=1), piece=3)
+    channel = receiver(stream)
+    assert channel.recv()[1] == b"x" * 100
+    assert channel.recv()[1] == b"y"
+
+
+def _flip_last_byte(record):
+    return record[:-1] + bytes([record[-1] ^ 1])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _flip_last_byte(_seal(seq=1)),
+        _seal(seq=0),  # replayed
+        _seal(seq=2),  # skipped ahead
+        _seal(seq=1, epoch=1),
+        seal(ENC_B2A, MAC_B2A, MsgType.DATA, 0, 1, b"reflected"),
+    ],
+    ids=["tampered", "replayed", "reordered", "epoch", "wrong-direction"],
+)
+def test_channel_stops_receiving_after_a_rejected_record(bad):
+    stream = ByteStream(_seal(seq=0) + bad + _seal(seq=1))
+    channel = receiver(stream)
+    channel.recv()
+    with pytest.raises(RecordError):
+        channel.recv()
+    assert channel.recv_seq == 1
+    with pytest.raises(RecordError, match="earlier failure"):
+        channel.recv()
+
+
+def test_channel_rejects_oversized_length_without_reading_the_body():
+    header = struct.pack(HEADER_FORMAT, MsgType.DATA, 0, 0, MAX_PAYLOAD_LEN + 1)
+    stream = ByteStream(header + b"body")
+    with pytest.raises(RecordError, match="limit"):
+        receiver(stream).recv()
+    assert bytes(stream.data) == b"body"
+
+
+@pytest.mark.parametrize("length", [0, 1, HEADER_LEN, HEADER_LEN + 3, -1])
+def test_channel_reports_a_closed_connection(socks, channels, length):
+    a, _ = socks
+    record = _seal()
+    a.sendall(record[:length])
+    a.close()
+    channel = channels[1]
+    with pytest.raises(FramingError):
+        channel.recv()
+    assert channel.recv_seq == 0
+
+
+def test_channel_stops_receiving_after_a_timeout(socks, channels):
+    a, b = socks
+    record = _seal()
+    a.sendall(record[:5])
+    b.settimeout(0.05)
+    with pytest.raises(TimeoutError):
+        channels[1].recv()
+    a.sendall(record[5:])
+    with pytest.raises(RecordError, match="earlier failure"):
+        channels[1].recv()
+
+
+def test_failed_send_consumes_the_seq_and_stops_sending():
+    class Broken(ByteStream):
+        def sendall(self, data):
+            raise TimeoutError("send timed out")
+
+    channel = RecordChannel(Broken(), A2B, B2A)
+    with pytest.raises(TimeoutError):
+        channel.send(MsgType.DATA, b"first")
+    assert channel.send_seq == 1
+    with pytest.raises(RecordError, match="earlier failure"):
+        channel.send(MsgType.DATA, b"second")
+
+
+def test_invalid_send_changes_nothing(channels):
+    a, b = channels
+    with pytest.raises(RecordError):
+        a.send(MsgType.DATA, bytes(MAX_PAYLOAD_LEN + 1))
+    assert a.send_seq == 0
+    a.send(MsgType.DATA, b"still works")
+    assert b.recv()[1] == b"still works"
+
+
+def test_concurrent_sends_use_each_seq_once_without_interleaving():
+    stream = ByteStream()
+    sender = RecordChannel(stream, A2B, B2A)
+    barrier = threading.Barrier(8)
+
+    def work(index):
+        barrier.wait(timeout=5)
+        for number in range(25):
+            sender.send(MsgType.DATA, f"{index}:{number}".encode() * 5)
+
+    threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    channel = receiver(stream)
+    received = {channel.recv()[1] for _ in range(200)}  # recv checks seq order
+    assert received == {f"{i}:{n}".encode() * 5 for i in range(8) for n in range(25)}
+    assert sender.send_seq == 200 and not stream.data
+
+
+@pytest.mark.parametrize(
+    "send_keys, recv_keys, epoch",
+    [((b"short", MAC_A2B), B2A, 0), (A2B, (ENC_B2A, b""), 0), (A2B, B2A, MAX_EPOCH + 1)],
+)
+def test_channel_rejects_bad_setup(send_keys, recv_keys, epoch):
+    with pytest.raises(RecordError):
+        RecordChannel(ByteStream(), send_keys, recv_keys, epoch)
