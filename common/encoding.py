@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Unambiguous length-prefixed encoding of byte fields."""
 
 

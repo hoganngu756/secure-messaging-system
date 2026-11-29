@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Command-line client. Run with ``python -m client.cli --user U --key PATH``."""
 
 import argparse

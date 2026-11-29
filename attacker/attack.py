@@ -1,4 +1,3 @@
-# Owner: split. Person A: replay-login, wrong-key. Person B: tamper, replay-record, flood.
 """Demonstration attacks, for use only against our own local deployment.
 
 Run with ``python -m attacker.attack <command> --target host:port``.
@@ -7,31 +6,26 @@ Run with ``python -m attacker.attack <command> --target host:port``.
 import argparse
 
 
-# Person A
 def replay_login(target: str) -> None:
     """Replay a captured login; the server must reject the stale nonce."""
     raise NotImplementedError
 
 
-# Person A
 def wrong_key(target: str) -> None:
     """Log in as a user while signing with another key; it must be rejected."""
     raise NotImplementedError
 
 
-# Person B
 def tamper(target: str) -> None:
     """Modify a record in transit; the receiver must reject its tag."""
     raise NotImplementedError
 
 
-# Person B
 def replay_record(target: str) -> None:
     """Resend a captured record; the receiver must reject its sequence number."""
     raise NotImplementedError
 
 
-# Person B
 def flood(target: str) -> None:
     """Open many connections to raise the risk score and trigger migration."""
     raise NotImplementedError

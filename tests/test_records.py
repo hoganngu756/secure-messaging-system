@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Placeholders for record-layer properties. Remove the mark as each is written."""
 
 import pytest

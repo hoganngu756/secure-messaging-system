@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Direct, authenticated and encrypted session between two clients."""
 
 import socket

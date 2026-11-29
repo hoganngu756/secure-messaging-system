@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 import hashlib
 import hmac
 

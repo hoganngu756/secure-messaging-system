@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Key derivation built from HMAC-SHA-256."""
 
 import hashlib

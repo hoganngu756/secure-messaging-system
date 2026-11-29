@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Risk score computed from traffic features, used to trigger migration."""
 
 from typing import Any

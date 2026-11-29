@@ -1,4 +1,3 @@
-<!-- Owner: shared -->
 ## What changed
 
 <!-- What and why, in a few sentences. -->

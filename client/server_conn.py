@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Client side of the server channel."""
 
 from dataclasses import dataclass

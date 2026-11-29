@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Server side of the login handshake."""
 
 import socket

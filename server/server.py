@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """TCP server: one thread per client. Run with ``python -m server.server``."""
 
 import socket

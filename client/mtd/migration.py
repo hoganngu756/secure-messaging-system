@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Moving an established session to a new endpoint."""
 
 from typing import Any

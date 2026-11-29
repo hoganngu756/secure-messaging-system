@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Record layer used by both the server channel and the peer channel.
 
 Wire format: type || epoch || seq || length || ciphertext || tag

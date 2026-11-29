@@ -1,2 +1,1 @@
-# Owner: shared
 """Chat client."""

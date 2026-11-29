@@ -1,4 +1,3 @@
-<!-- Owner: shared -->
 # keys/
 
 | File | Contents | In git? |

@@ -1,4 +1,3 @@
-# Owner: shared (interface file: changes need a heads-up and an API.md update)
 """Message types, state enums and wire-format sizes."""
 
 from enum import Enum, IntEnum

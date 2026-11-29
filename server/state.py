@@ -1,4 +1,3 @@
-# Owner: Person A (server side)
 """Thread-safe table of user states and chat sessions."""
 
 import threading

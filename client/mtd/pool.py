@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Pool of endpoints a session may migrate between."""
 
 from collections.abc import Sequence

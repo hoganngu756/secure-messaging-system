@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Building blocks for the signed Diffie-Hellman handshakes."""
 
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey

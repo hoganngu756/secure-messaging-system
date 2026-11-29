@@ -1,4 +1,3 @@
-# Owner: shared
 """Loading of config.json."""
 
 import json

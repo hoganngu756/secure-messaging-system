@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Placeholders for handshake properties. Remove the mark as each is written."""
 
 import pytest

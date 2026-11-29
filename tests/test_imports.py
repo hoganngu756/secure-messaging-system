@@ -1,4 +1,3 @@
-# Owner: shared
 import importlib
 
 import pytest

@@ -1,4 +1,3 @@
-# Owner: Person B (peer side + MTD)
 """Random values: PRNG output mixed through HMAC.
 
 The HMAC key is derived from the host's RSA private key, so a weak or observed
