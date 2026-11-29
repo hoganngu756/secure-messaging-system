@@ -66,13 +66,18 @@ class StateTable:
 
             if uid not in self._states:
                 return False
-            for pair in [pair for pair in self._pending if uid in pair]:
-                del self._pending[pair]
-                self._set_idle_locked(pair)
-            for sid in [sid for sid, pair in self._sessions.items() if uid in pair]:
-                self._set_idle_locked(self._sessions.pop(sid))
-            del self._states[uid]
+            self._disconnect_locked(uid)
             return True
+
+    def disconnect(self, uid: str) -> list[Pair]:
+        """Take a user offline and return the pending requests this cancelled.
+
+        Has the effect of set_online(uid, False). Returns the (requester, target)
+        pairs involving ``uid``, or an empty list if the user was not online.
+        """
+        with self.lock:
+            self._expire_locked()
+            return self._disconnect_locked(uid)
 
     def list_idle(self, exclude: str | None = None) -> list[str]:
         """Return the sorted IDs of IDLE users, omitting ``exclude``."""
@@ -168,6 +173,16 @@ class StateTable:
     def _set_idle_locked(self, pair: Pair) -> None:
         for uid in pair:
             self._states[uid] = ServerState.IDLE
+
+    def _disconnect_locked(self, uid: str) -> list[Pair]:
+        cancelled = [pair for pair in self._pending if uid in pair]
+        for pair in cancelled:
+            del self._pending[pair]
+            self._set_idle_locked(pair)
+        for sid in [sid for sid, pair in self._sessions.items() if uid in pair]:
+            self._set_idle_locked(self._sessions.pop(sid))
+        self._states.pop(uid, None)
+        return cancelled
 
     def _expire_locked(self) -> None:
         now = self._clock()

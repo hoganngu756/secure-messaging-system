@@ -242,6 +242,53 @@ def test_old_sid_cannot_end_new_session(table):
     assert states(table, "alice", "bob") == [BUSY, BUSY]
 
 
+# Disconnecting
+
+
+@pytest.mark.parametrize("leaver, other", [("alice", "bob"), ("bob", "alice")])
+def test_disconnect_returns_the_cancelled_request(table, leaver, other):
+    table.request_chat("alice", "bob")
+    assert table.disconnect(leaver) == [("alice", "bob")]
+    assert states(table, leaver, other) == [OFFLINE, IDLE]
+    assert table.disconnect(leaver) == []
+    assert table.expire_requests() == []
+
+
+def test_disconnect_leaves_other_requests_pending(table):
+    table.set_online("dave")
+    table.request_chat("alice", "bob")
+    table.request_chat("carol", "dave")
+    assert table.disconnect("alice") == [("alice", "bob")]
+    assert states(table, "carol", "dave") == [PENDING, PENDING]
+
+
+def test_disconnect_of_idle_user(table):
+    assert table.disconnect("alice") == []
+    assert table.state_of("alice") is OFFLINE
+
+
+@pytest.mark.parametrize("leaver, other", [("alice", "bob"), ("bob", "alice")])
+def test_disconnect_ends_a_session(table, leaver, other):
+    table.request_chat("alice", "bob")
+    sid = table.accept("alice", "bob")
+    assert table.disconnect(leaver) == []
+    assert states(table, leaver, other) == [OFFLINE, IDLE]
+    assert not table.end_session(sid, other)
+
+
+def test_disconnect_of_offline_user(table):
+    before = states(table, "alice", "bob", "carol")
+    assert table.disconnect("mallory") == []
+    assert states(table, "alice", "bob", "carol") == before
+
+
+def test_disconnect_does_not_report_an_expired_request(table, clock):
+    table.request_chat("alice", "bob")
+    clock.now += 30
+    assert table.disconnect("alice") == []
+    assert table.expire_requests() == [("alice", "bob")]
+
+
 # Concurrency
 
 

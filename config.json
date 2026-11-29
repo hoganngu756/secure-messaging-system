@@ -13,7 +13,11 @@
     "chat_request_s": 30,
     "handshake_window_s": 60,
     "migration_attempt_s": 5,
-    "session_idle_s": 120
+    "session_idle_s": 120,
+    "expiry_sweep_s": 1
+  },
+  "limits": {
+    "max_concurrent_logins": 32
   },
   "mtd": {
     "endpoint_pool": [
