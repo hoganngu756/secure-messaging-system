@@ -9,7 +9,7 @@ import types
 import pytest
 from cryptography.hazmat.primitives import serialization
 
-from client.server_conn import ServerConnection
+from client.server_conn import Incoming, ServerConnection
 from common import handshake, kdf, prng
 from common.constants import (
     DH_G,
@@ -24,6 +24,7 @@ from common.encoding import pack_fields, unpack_fields
 from common.framing import recv_frame, send_frame
 from common.handshake import HandshakeError
 from common.keys import KeyLoadError, load_private_key, load_public_key, validate_uid
+from common.messages import encode_decline_request, encode_incoming
 from common.records import RecordChannel, seal
 from server import login
 from server.login import handle_login
@@ -176,7 +177,7 @@ def test_happy_path(listener, table, config, private_keys):
     client.login()
     thread.join(timeout=10)
     conn, (uid, server_keys) = results[0]
-    with conn, client.sock:
+    with conn:
         assert uid == "alice"
         assert client.keys == server_keys
         channel = client.channel
@@ -190,13 +191,13 @@ def test_happy_path(listener, table, config, private_keys):
             recv_keys=(server_keys.enc_a2b, server_keys.mac_a2b),
         )
         conn.settimeout(10)
-        client.sock.settimeout(10)
-        channel.send(MsgType.LIST, b"up")
-        assert server_channel.recv() == (MsgType.LIST, b"up")
-        server_channel.send(MsgType.LIST, b"down")
-        assert channel.recv() == (MsgType.LIST, b"down")
+        client.decline("bob")
+        assert server_channel.recv() == (MsgType.DECLINE, encode_decline_request("bob"))
+        server_channel.send(MsgType.INCOMING, encode_incoming("bob"))
+        assert client.next_event(timeout=10) == Incoming("bob")
         with pytest.raises(HandshakeError, match="already logged in"):
             client.login()
+        client.close()
 
 
 def test_message_flow_and_confirmation(connect, table, private_keys):

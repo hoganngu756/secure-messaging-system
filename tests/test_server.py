@@ -30,7 +30,6 @@ from server.server import (
     run_server,
     set_send_timeout,
 )
-from server.state import StateTable
 
 pytestmark = pytest.mark.usefixtures("missing_helpers")
 
@@ -43,47 +42,23 @@ OFFLINE, IDLE, PENDING, BUSY = (
 )
 
 
-def wait_until(condition, timeout=10.0):
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "condition not reached"
-        time.sleep(0.01)
-
-
-class RunningServer:
-    """run_server in a thread, listening on a free port."""
-
-    def __init__(self, config, table=None, listener=None):
-        sock = socket.create_server(("127.0.0.1", 0)) if listener is None else listener
-        self.address = sock.getsockname()
-        config["server"] = {"host": self.address[0], "port": self.address[1]}
-        self.config = config
-        self.table = table
-        self.stop = threading.Event()
-        self.thread = threading.Thread(
-            target=run_server,
-            args=(config,),
-            kwargs={"listener": sock, "stop": self.stop, "state_table": table},
-            daemon=True,
-        )
-        self.thread.start()
-
-    def shut_down(self):
-        self.stop.set()
-        self.thread.join(timeout=10)
-        assert not self.thread.is_alive(), "server did not stop"
-
-
 class Client:
-    """A logged-in client speaking server-channel messages."""
+    """A logged-in client that sends and reads server-channel records itself.
+
+    Only the client side of the handshake is used, so no receive thread runs.
+    """
 
     def __init__(self, config, uid, key):
         self.uid = uid
-        self.connection = ServerConnection(config, uid, key)
-        self.connection.login()
-        self.sock = self.connection.sock
+        address = (config["server"]["host"], config["server"]["port"])
+        self.sock = socket.create_connection(address, timeout=10)
+        self.keys = ServerConnection(config, uid, key)._exchange(self.sock, 10)
         self.sock.settimeout(10)
-        self.channel = self.connection.channel
+        self.channel = RecordChannel(
+            self.sock,
+            send_keys=(self.keys.enc_a2b, self.keys.mac_a2b),
+            recv_keys=(self.keys.enc_b2a, self.keys.mac_b2a),
+        )
 
     def send(self, msg_type, payload):
         self.channel.send(msg_type, payload)
@@ -136,41 +111,6 @@ def quiet(*clients):
     """
     for client in clients:
         client.list()
-
-
-@pytest.fixture
-def server_config(config):
-    config["timeouts"]["chat_request_s"] = 3
-    config["timeouts"]["expiry_sweep_s"] = 0.05
-    return config
-
-
-@pytest.fixture
-def table(private_keys, server_config):
-    return StateTable(
-        private_keys["server"],
-        chat_request_timeout_s=server_config["timeouts"]["chat_request_s"],
-    )
-
-
-@pytest.fixture
-def start(server_config, table):
-    """Return a function starting a server; all are stopped after the test."""
-    servers = []
-
-    def start_server(**kwargs):
-        kwargs.setdefault("table", table)
-        servers.append(RunningServer(server_config, **kwargs))
-        return servers[-1]
-
-    yield start_server
-    for running in servers:
-        running.shut_down()
-
-
-@pytest.fixture
-def server(start):
-    return start()
 
 
 @pytest.fixture
@@ -335,7 +275,7 @@ def test_disconnect_during_a_request(server, login, table, leaver):
 
 
 @pytest.mark.parametrize("leaver", [0, 1])
-def test_disconnect_during_a_session(server, login, table, leaver):
+def test_disconnect_during_a_session(server, login, table, leaver, wait_until):
     pair = login("alice"), login("bob")
     start_chat(*pair)
     pair[leaver].close()
@@ -345,7 +285,7 @@ def test_disconnect_during_a_session(server, login, table, leaver):
     quiet(other)
 
 
-def test_user_can_log_in_again_after_disconnecting(server, login, table):
+def test_user_can_log_in_again_after_disconnecting(server, login, table, wait_until):
     login("alice").close()
     wait_until(lambda: table.state_of("alice") is OFFLINE)
     bob = login("bob")
@@ -418,7 +358,7 @@ def test_invalid_messages_are_ignored_then_close_the_connection(server, login, t
 @pytest.mark.parametrize("damage", ["tag", "replay", "length", "garbage"])
 def test_bad_record_closes_only_that_connection(server, login, table, damage):
     alice, bob = login("alice"), login("bob")
-    keys = alice.connection.keys
+    keys = alice.keys
     seq = alice.channel.send_seq
     record = seal(keys.enc_a2b, keys.mac_a2b, MsgType.LIST, 0, seq, b"")
     if damage == "tag":

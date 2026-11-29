@@ -1,6 +1,9 @@
 import hashlib
 import hmac
 import secrets
+import socket
+import threading
+import time
 import types
 
 import pytest
@@ -13,6 +16,8 @@ from common.config import load_config
 from common.constants import DH_G, DH_P, NONCE_LEN, SID_LEN
 from common.encoding import pack_fields
 from common.handshake import HandshakeError
+from server.server import run_server
+from server.state import StateTable
 
 USERS = ("alice", "bob", "carol", "dave")
 
@@ -106,3 +111,78 @@ def config(keys_dir):
     config = load_config()
     config["keys_dir"] = str(keys_dir)
     return config
+
+
+# A real server
+
+
+@pytest.fixture(scope="session")
+def wait_until():
+    """Return a function that polls until a condition holds."""
+
+    def wait(condition, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            assert time.monotonic() < deadline, "condition not reached"
+            time.sleep(0.01)
+
+    return wait
+
+
+class RunningServer:
+    """run_server in a thread, listening on a free port."""
+
+    def __init__(self, config, table=None, listener=None):
+        sock = socket.create_server(("127.0.0.1", 0)) if listener is None else listener
+        self.address = sock.getsockname()
+        config["server"] = {"host": self.address[0], "port": self.address[1]}
+        self.config = config
+        self.table = table
+        self.stop = threading.Event()
+        self.thread = threading.Thread(
+            target=run_server,
+            args=(config,),
+            kwargs={"listener": sock, "stop": self.stop, "state_table": table},
+            daemon=True,
+        )
+        self.thread.start()
+
+    def shut_down(self):
+        self.stop.set()
+        self.thread.join(timeout=10)
+        assert not self.thread.is_alive(), "server did not stop"
+
+
+@pytest.fixture
+def server_config(config):
+    config["timeouts"]["chat_request_s"] = 3
+    config["timeouts"]["expiry_sweep_s"] = 0.05
+    return config
+
+
+@pytest.fixture
+def table(private_keys, server_config):
+    return StateTable(
+        private_keys["server"],
+        chat_request_timeout_s=server_config["timeouts"]["chat_request_s"],
+    )
+
+
+@pytest.fixture
+def start(server_config, table):
+    """Return a function starting a server; all are stopped after the test."""
+    servers = []
+
+    def start_server(**kwargs):
+        kwargs.setdefault("table", table)
+        servers.append(RunningServer(server_config, **kwargs))
+        return servers[-1]
+
+    yield start_server
+    for running in servers:
+        running.shut_down()
+
+
+@pytest.fixture
+def server(start):
+    return start()
