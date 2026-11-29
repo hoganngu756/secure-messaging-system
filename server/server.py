@@ -1,31 +1,40 @@
-"""Server: listener + one thread per client. Never relays chat."""
+# Owner: Person A (server side)
+"""TCP server: one thread per client. Run with ``python -m server.server``."""
+
 import socket
-import threading
+from typing import Any
 
-import config
-from .state import StateTable
-
-
-def handle_client(conn, table: StateTable):
-    try:
-        # TODO: server_login -> loop on records (LIST, CHAT_REQ, ACCEPT, DECLINE, END)
-        pass
-    except Exception:
-        pass  # one handler's failure must not stop others
-    finally:
-        conn.close()
+from common.constants import Endpoint
+from server.state import StateTable
 
 
-def main():
-    table = StateTable()
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(config.SERVER_ADDR)
-    srv.listen(64)
-    print("server listening on", config.SERVER_ADDR)
-    while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=handle_client, args=(conn, table), daemon=True).start()
+def handle_client(
+    conn: socket.socket,
+    addr: Endpoint,
+    state_table: StateTable,
+    config: dict[str, Any],
+) -> None:
+    """Serve one client: log in, then process server-channel records.
+
+    Catches and logs every error raised while serving this client, so a failure
+    here never stops other handlers. Always closes ``conn`` and marks the user
+    OFFLINE on exit.
+    """
+    raise NotImplementedError
+
+
+def run_server(config: dict[str, Any]) -> None:
+    """Listen on config["server"] and start a handle_client thread per connection.
+
+    A failure in one client's handler, or in accepting one connection, must never
+    stop the others.
+    """
+    raise NotImplementedError
+
+
+def main() -> None:
+    """Load the configuration and run the server."""
+    raise NotImplementedError
 
 
 if __name__ == "__main__":

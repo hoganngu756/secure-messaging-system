@@ -1,34 +1,34 @@
-"""Command-line client: list, chat, accept, decline, send, close, quit."""
-import sys
+# Owner: Person A (server side)
+"""Command-line client. Run with ``python -m client.cli --user U --key PATH``."""
+
+import argparse
+
+COMMANDS = ("list", "chat", "accept", "decline", "send", "close", "quit")
+"""Interactive commands to support:
+
+list              show idle users
+chat <user>       request a chat
+accept <user>     accept an incoming request
+decline <user>    decline an incoming request
+send <text>       send a message to the peer
+close             end the current session
+quit              log out and exit
+"""
 
 
-def main(uid: str):
-    # TODO: connect + client_login, start peer listener, background thread for server events
-    while True:
-        try:
-            line = input(f"{uid}> ").strip()
-        except EOFError:
-            break
-        if not line:
-            continue
-        cmd, *args = line.split(maxsplit=1)
-        if cmd == "list":
-            pass  # LIST
-        elif cmd == "chat":
-            pass  # CHAT_REQ <user>
-        elif cmd == "accept":
-            pass  # ACCEPT, open endpoint, reply with E_B
-        elif cmd == "decline":
-            pass  # DECLINE
-        elif cmd == "send":
-            pass  # session.send
-        elif cmd == "close":
-            pass  # CLOSE + END(SID)
-        elif cmd == "quit":
-            break
-        else:
-            print("commands: list chat accept decline send close quit")
+def build_parser() -> argparse.ArgumentParser:
+    """Return the parser for the client's command-line arguments."""
+    parser = argparse.ArgumentParser(prog="client.cli", description="Secure chat client")
+    parser.add_argument("--user", required=True, help="user ID")
+    parser.add_argument("--key", required=True, help="path to the user's RSA private key (PEM)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Parse arguments, log in and run the interactive command loop."""
+    build_parser().parse_args(argv)
+    raise NotImplementedError
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "alice")
+    main()

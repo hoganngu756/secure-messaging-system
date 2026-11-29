@@ -1,21 +1,37 @@
-"""Signed-DH handshake helpers (login and peer session)."""
+# Owner: Person B (peer side + MTD)
+"""Building blocks for the signed Diffie-Hellman handshakes."""
+
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 
 
-def client_login(sock, uid, priv, rng):
-    """U->S: uid,N_c,X. S->U: N_s,Y. U->S: Sig(uid,N_c,N_s,X,Y). Returns server-channel Directions."""
+class HandshakeError(Exception):
+    """Raised when any handshake check fails."""
+
+
+def dh_public(g: int, p: int, exponent: int) -> int:
+    """Return the DH public value pow(g, exponent, p)."""
     raise NotImplementedError
 
 
-def server_login(sock, pubkeys, rng, nonce_store):
-    """Verify signature, consume N_s, derive keys, send key-confirmation MAC. Returns (uid, send, recv)."""
+def check_dh_value(y: int, p: int) -> None:
+    """Require 1 < y < p - 1; raise HandshakeError otherwise."""
     raise NotImplementedError
 
 
-def initiator_session(sock, sid, me, peer, priv, rng):
-    """Alice side: SID,A,B,N_a,X_a,Sig_A -> expect B reply -> key-confirm MACs. Returns (send, recv, mig_key)."""
+def sign(private_key: RSAPrivateKey, *fields: bytes) -> bytes:
+    """Return an RSA signature (PSS, SHA-256) over pack_fields(*fields)."""
     raise NotImplementedError
 
 
-def responder_session(sock, approved_sids, pubkeys, priv, rng):
-    """Bob side: cheap SID lookup, then verify sig; mark SID used only after key confirmation."""
+def verify(public_key: RSAPublicKey, signature: bytes, *fields: bytes) -> None:
+    """Check a signature made by sign(); raise HandshakeError if invalid."""
+    raise NotImplementedError
+
+
+def key_confirmation(mac_key: bytes, transcript: bytes) -> bytes:
+    """Return HMAC-SHA-256(mac_key, transcript).
+
+    Proves the sender holds the derived key and saw the same transcript. The
+    receiver compares it with hmac.compare_digest.
+    """
     raise NotImplementedError

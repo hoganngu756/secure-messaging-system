@@ -1,0 +1,44 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 9000
+  },
+  "dh": {
+    "p_bits": 2048,
+    "g": 2
+  },
+  "timeouts": {
+    "login_nonce_s": 10,
+    "chat_request_s": 30,
+    "handshake_window_s": 60,
+    "migration_attempt_s": 5,
+    "session_idle_s": 120
+  },
+  "mtd": {
+    "endpoint_pool": [
+      {"host": "127.0.0.1", "port": 9001},
+      {"host": "127.0.0.1", "port": 9002},
+      {"host": "127.0.0.1", "port": 9003},
+      {"host": "127.0.0.1", "port": 9004},
+      {"host": "127.0.0.1", "port": 9005},
+      {"host": "127.0.0.1", "port": 9006}
+    ],
+    "migration_interval_s": 60,
+    "migration_jitter_s": 10,
+    "cooldown_s": 10,
+    "max_migrations_per_minute": 4
+  },
+  "risk": {
+    "window_s": 1,
+    "weights": {
+      "new_connections": 0.25,
+      "unfinished_handshakes": 0.25,
+      "failed_checks": 0.25,
+      "accept_queue_fill": 0.15,
+      "message_rate": 0.10
+    },
+    "t_mid": 0.4,
+    "t_high": 0.7,
+    "high_windows_required": 2
+  }
+}
