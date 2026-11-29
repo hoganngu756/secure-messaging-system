@@ -1,4 +1,4 @@
-# secure-messaging-system
+# Secure Messaging System
 
 A secure chat application with Moving-Target Defense. A central server handles
 login and chat setup, then two clients talk directly over an encrypted,
