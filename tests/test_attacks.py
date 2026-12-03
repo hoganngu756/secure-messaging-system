@@ -5,7 +5,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import attacker.attack as attack
-from attacker.attack import COMMANDS, RecordingProxy, build_parser, main
+from attacker.attack import DEFENDED, INVALID, COMMANDS, RecordingProxy, build_parser, main
 from client.server_conn import ServerConnection
 from common import handshake, prng
 from common.constants import DH_P, NONCE_LEN, ServerState
@@ -223,7 +223,10 @@ def test_missing_key_file(run, target, tmp_path):
 
 
 def test_parser_lists_every_command():
-    assert list(COMMANDS) == ["replay-login", "wrong-key", "tamper", "replay-record", "flood"]
+    assert list(COMMANDS) == [
+        "replay-login", "wrong-key", "tamper", "replay-record", "fabricate", "sniff",
+        "flood", "mtd-demo",
+    ]
     help_text = build_parser().format_help()
     assert all(name in help_text for name in COMMANDS)
 
@@ -231,24 +234,54 @@ def test_parser_lists_every_command():
 @pytest.mark.parametrize(
     "command, flags",
     [
-        ("replay-login", {"user", "key_path"}),
-        ("wrong-key", {"user"}),
+        ("replay-login", {"target", "user", "key_path"}),
+        ("wrong-key", {"target", "user"}),
+        ("flood", {"target"}),
         ("tamper", set()),
         ("replay-record", set()),
-        ("flood", set()),
+        ("fabricate", set()),
+        ("sniff", set()),
+        ("mtd-demo", set()),
     ],
 )
 def test_options_per_command(command, flags):
-    options = vars(build_parser().parse_args([command, "--target", "127.0.0.1:9000"]))
-    assert set(options) == {"command", "func", "target"} | flags
+    arguments = [command, "--target", "127.0.0.1:9000"] if "target" in flags else [command]
+    options = vars(build_parser().parse_args(arguments))
+    assert set(options) == {"command", "func"} | flags
     if "user" in flags:
         assert options["user"] == "alice"
 
 
-@pytest.mark.parametrize("command", ["tamper", "replay-record", "flood"])
-def test_other_attacks_are_not_implemented(command):
-    with pytest.raises(NotImplementedError):
-        main([command, "--target", "127.0.0.1:9000"])
+@pytest.fixture
+def demo_keys(monkeypatch, private_keys, config):
+    import copy
+
+    from attacker import peer_attacks
+
+    monkeypatch.setattr(peer_attacks, "_load_keys", lambda _config: {
+        "alice": private_keys["alice"], "bob": private_keys["bob"]})
+    monkeypatch.setattr(peer_attacks, "load_config", lambda: copy.deepcopy(config))
+
+
+@pytest.mark.parametrize("command", ["tamper", "replay-record", "fabricate", "sniff"])
+def test_peer_attacks_are_rejected(command, demo_keys, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main([command])
+    assert exit_info.value.code == DEFENDED, capsys.readouterr().out
+    assert "REJECTED" in capsys.readouterr().out
+
+
+def test_flood_without_a_listener_is_invalid(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["flood", "--target", f"127.0.0.1:{_closed_port()}"])
+    assert exit_info.value.code == INVALID
+
+
+def _closed_port():
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        return sock.getsockname()[1]
 
 
 # Recording proxy
