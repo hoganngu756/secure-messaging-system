@@ -16,6 +16,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from attacker import peer_attacks
 from client.server_conn import ServerConnection
 from common.config import DEFAULT_CONFIG_PATH, load_config
 from common.constants import TAG_LEN, Endpoint
@@ -269,19 +270,51 @@ def wrong_key(target: str, user: str = DEFAULT_USER) -> int:
     return _report(False, f"logged in as {user} with the wrong key")
 
 
-def tamper(target: str) -> None:
-    """Modify a record in transit; the receiver must reject its tag."""
-    raise NotImplementedError
+def _peer_demo(func: Any, success: str, failure: str) -> int:
+    try:
+        defended = func()
+    except peer_attacks.DemoError as error:
+        raise AttackError(str(error)) from error
+    return _report(defended, success if defended else failure)
 
 
-def replay_record(target: str) -> None:
-    """Resend a captured record; the receiver must reject its sequence number."""
-    raise NotImplementedError
+def tamper(target: str | None = None) -> int:
+    """Modify a chat record in transit; the receiver must reject its tag."""
+    return _peer_demo(peer_attacks.tamper, "bob refused the modified record",
+                      "bob accepted a modified record")
 
 
-def flood(target: str) -> None:
+def replay_record(target: str | None = None) -> int:
+    """Resend a captured chat record; the receiver must reject its sequence number."""
+    return _peer_demo(peer_attacks.replay_record, "bob refused the replayed record",
+                      "bob accepted a replayed record")
+
+
+def fabricate(target: str | None = None) -> int:
+    """Inject a made-up chat record; the receiver must reject its tag."""
+    return _peer_demo(peer_attacks.fabricate, "bob refused the forged record",
+                      "bob accepted a forged record")
+
+
+def sniff(target: str | None = None) -> int:
+    """Capture a chat on the wire; no message text may appear in it."""
+    return _peer_demo(peer_attacks.sniff, "the capture held no plaintext",
+                      "plaintext was visible on the wire")
+
+
+def flood(target: str) -> int:
     """Open many connections to raise the risk score and trigger migration."""
-    raise NotImplementedError
+    address = parse_target(target)
+    _check_reachable(address)
+    moved = peer_attacks.flood(address)
+    return _report(moved, "the client moved its chat to a new endpoint" if moved
+                   else "the endpoint stayed open under the flood")
+
+
+def mtd_demo(target: str | None = None) -> int:
+    """Show scheduled migration, risk-triggered migration and reduced tracking."""
+    return _peer_demo(peer_attacks.mtd_demo, "all three MTD checks held",
+                      "an MTD check failed (see above)")
 
 
 COMMANDS = {
@@ -289,8 +322,13 @@ COMMANDS = {
     "wrong-key": wrong_key,
     "tamper": tamper,
     "replay-record": replay_record,
+    "fabricate": fabricate,
+    "sniff": sniff,
     "flood": flood,
+    "mtd-demo": mtd_demo,
 }
+LOCAL_DEMOS = (tamper, replay_record, fabricate, sniff, mtd_demo)
+"""Attacks that run their own alice-bob session and need no --target."""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -299,7 +337,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, func in COMMANDS.items():
         sub = subparsers.add_parser(name, help=func.__doc__.splitlines()[0])
-        sub.add_argument("--target", required=True, metavar="host:port")
+        if func not in LOCAL_DEMOS:
+            sub.add_argument("--target", required=True, metavar="host:port")
         if func in (replay_login, wrong_key):
             sub.add_argument("--user", default=DEFAULT_USER, help="user to impersonate")
         if func is replay_login:
