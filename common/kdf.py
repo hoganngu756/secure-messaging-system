@@ -4,6 +4,8 @@ import hashlib
 import hmac
 from dataclasses import dataclass, field
 
+from common.encoding import pack_fields
+
 
 def kdf(secret: bytes, salt: bytes, label: bytes) -> bytes:
     """Return HMAC(HMAC(salt, secret), label) using SHA-256 (32 bytes).
@@ -32,7 +34,24 @@ class SessionKeys:
 def derive_session_keys(shared: bytes, sid: bytes, n_a: bytes, n_b: bytes) -> SessionKeys:
     """Derive the five session keys from a DH shared secret.
 
-    Each key is kdf(shared, salt, label) with a distinct label. The salt binds
-    sid, n_a and n_b using an unambiguous encoding (pack_fields).
+    Each key is kdf(shared, salt, label) with a distinct label. The salt is
+    SHA-256(pack_fields(sid, n_a, n_b)), which binds the keys to this session
+    and to both nonces. At login sid is b"".
     """
-    raise NotImplementedError
+    salt = hashlib.sha256(pack_fields(sid, n_a, n_b)).digest()
+    return SessionKeys(*(kdf(shared, salt, label) for label in SESSION_KEY_LABELS))
+
+
+SESSION_KEY_LABELS = (b"enc a2b", b"mac a2b", b"enc b2a", b"mac b2a", b"migration")
+"""KDF labels, in SessionKeys field order."""
+
+
+def ratchet(migration_key: bytes, epoch: int, n_1: bytes, n_2: bytes) -> bytes:
+    """Return the secret for ``epoch``: HMAC(migration_key, "ratchet" || epoch || n_1 || n_2).
+
+    Used on migration: the next epoch's SessionKeys are
+    derive_session_keys(ratchet(...), sid, n_1, n_2). HMAC is one-way, so the
+    keys of one epoch do not reveal those of an earlier one.
+    """
+    message = pack_fields(b"ratchet", epoch.to_bytes(4, "big"), n_1, n_2)
+    return hmac.new(migration_key, message, hashlib.sha256).digest()
