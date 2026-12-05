@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+.venv/
+venv/
+
+# Keys: ignore all PEM files in keys/, keep only public keys
+keys/*.pem
+!keys/*.pub.pem
+
+# OS
+.DS_Store

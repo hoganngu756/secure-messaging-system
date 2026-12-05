@@ -1,0 +1,3 @@
+pytest>=8
+# Used for RSA signing/verification (and loading RSA keys) only.
+cryptography>=42
