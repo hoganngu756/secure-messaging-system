@@ -304,6 +304,7 @@ class Client:
         session = self._session_factory(
             self.config, self.uid, approval.peer_id, approval.sid, self.private_key
         )
+        session.notify = self._say
         with self._lock:
             abandoned = chat.ended
             if not abandoned:

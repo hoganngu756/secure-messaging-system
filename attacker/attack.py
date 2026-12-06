@@ -16,6 +16,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from attacker import peer_attacks
 from client.server_conn import ServerConnection
 from common.config import DEFAULT_CONFIG_PATH, load_config
 from common.constants import TAG_LEN, Endpoint
@@ -269,19 +270,45 @@ def wrong_key(target: str, user: str = DEFAULT_USER) -> int:
     return _report(False, f"logged in as {user} with the wrong key")
 
 
-def tamper(target: str) -> None:
+def _peer_demo(func: Any, success: str, failure: str) -> int:
+    try:
+        defended = func()
+    except peer_attacks.DemoError as error:
+        raise AttackError(str(error)) from error
+    return _report(defended, success if defended else failure)
+
+
+def tamper() -> int:
     """Modify a record in transit; the receiver must reject its tag."""
-    raise NotImplementedError
+    return _peer_demo(peer_attacks.tamper, "bob refused the modified record",
+                      "bob accepted a modified record")
 
 
-def replay_record(target: str) -> None:
+def replay_record() -> int:
     """Resend a captured record; the receiver must reject its sequence number."""
-    raise NotImplementedError
+    return _peer_demo(peer_attacks.replay_record, "bob refused the replayed record",
+                      "bob accepted a replayed record")
 
 
-def flood(target: str) -> None:
+def fabricate() -> int:
+    """Inject a forged record; the receiver must reject its tag."""
+    return _peer_demo(peer_attacks.fabricate, "bob refused the forged record",
+                      "bob accepted a forged record")
+
+
+def sniff() -> int:
+    """Capture a chat on the wire; it must contain no plaintext."""
+    return _peer_demo(peer_attacks.sniff, "the capture held no plaintext",
+                      "plaintext was visible on the wire")
+
+
+def flood(target: str) -> int:
     """Open many connections to raise the risk score and trigger migration."""
-    raise NotImplementedError
+    address = parse_target(target)
+    _check_reachable(address)
+    moved = peer_attacks.flood(address)
+    return _report(moved, "the client moved its chat to a new endpoint" if moved
+                   else "the endpoint stayed open under the flood")
 
 
 COMMANDS = {
@@ -289,8 +316,11 @@ COMMANDS = {
     "wrong-key": wrong_key,
     "tamper": tamper,
     "replay-record": replay_record,
+    "fabricate": fabricate,
+    "sniff": sniff,
     "flood": flood,
 }
+LOCAL_DEMOS = (tamper, replay_record, fabricate, sniff)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -299,7 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, func in COMMANDS.items():
         sub = subparsers.add_parser(name, help=func.__doc__.splitlines()[0])
-        sub.add_argument("--target", required=True, metavar="host:port")
+        if func not in LOCAL_DEMOS:
+            sub.add_argument("--target", required=True, metavar="host:port")
         if func in (replay_login, wrong_key):
             sub.add_argument("--user", default=DEFAULT_USER, help="user to impersonate")
         if func is replay_login:
