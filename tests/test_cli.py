@@ -375,7 +375,7 @@ def test_failed_handshake_reports_end(server, user, states, wait_until, failing)
     assert broken.out.lines[-1] == "not in a session"
 
 
-def test_unimplemented_peer_session_is_handled(server, user, private_keys, server_config):
+def test_failed_real_handshake_is_handled(server, user, private_keys, server_config):
     bob = user("bob")
     out = Output()
     alice = Client(server_config, "alice", private_keys["alice"], out=out)
@@ -385,7 +385,7 @@ def test_unimplemented_peer_session_is_handled(server, user, private_keys, serve
         assert alice.handle("chat bob")
         bob.out.wait_for("alice wants to chat")
         bob.do("accept alice")
-        out.wait_for("could not connect to bob: NotImplementedError")
+        out.wait_for("could not connect to bob: handshake failed")
         assert alice.handle("list")
     finally:
         alice.quit()

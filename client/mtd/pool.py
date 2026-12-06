@@ -1,8 +1,12 @@
 """Pool of endpoints a session may migrate between."""
 
-from collections.abc import Sequence
+import random
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from common.constants import Endpoint
+
+_fallback = random.Random()
 
 
 class EndpointPool:
@@ -11,9 +15,29 @@ class EndpointPool:
     def __init__(self, endpoints: Sequence[Endpoint]) -> None:
         self.endpoints = list(endpoints)
 
-    def pick(self, exclude: Endpoint | None = None) -> Endpoint:
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "EndpointPool":
+        return cls([(entry["host"], entry["port"]) for entry in config["mtd"]["endpoint_pool"]])
+
+    def __contains__(self, endpoint: object) -> bool:
+        return endpoint in self.endpoints
+
+    def pick(
+        self,
+        exclude: Endpoint | None = None,
+        random_bytes: Callable[[int], bytes] | None = None,
+    ) -> Endpoint:
         """Return an endpoint chosen uniformly at random, never ``exclude``.
 
         Raises ValueError if no endpoint is eligible.
         """
-        raise NotImplementedError
+        eligible = [endpoint for endpoint in self.endpoints if endpoint != exclude]
+        if not eligible:
+            raise ValueError("no endpoint in the pool is eligible")
+        if random_bytes is None:
+            return _fallback.choice(eligible)
+        limit = (2**32 // len(eligible)) * len(eligible)
+        while True:
+            value = int.from_bytes(random_bytes(4), "big")
+            if value < limit:
+                return eligible[value % len(eligible)]

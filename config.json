@@ -20,6 +20,8 @@
     "max_concurrent_logins": 32
   },
   "mtd": {
+    "enabled": true,
+    "max_unauthenticated": 16,
     "endpoint_pool": [
       {"host": "127.0.0.1", "port": 9001},
       {"host": "127.0.0.1", "port": 9002},
