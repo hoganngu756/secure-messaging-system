@@ -1,5 +1,3 @@
-"""Helpers for tests that run real peer sessions."""
-
 import copy
 import itertools
 import socket
@@ -24,11 +22,7 @@ def free_pool(count: int = 6) -> list[dict]:
 
 
 def run_pair(config, private_keys, sid=None, a_id="alice", b_id="bob"):
-    """Run a handshake between two real sessions; return (initiator, responder).
-
-    The responder listens on the first endpoint of the configured pool. Raises
-    the responder's error if its side fails.
-    """
+    # establish a test chat
     sid = sid or new_sid()
     entry = config["mtd"]["endpoint_pool"][0]
     endpoint = (entry["host"], entry["port"])
@@ -39,7 +33,7 @@ def run_pair(config, private_keys, sid=None, a_id="alice", b_id="bob"):
     def respond():
         try:
             b.accept_as_responder(listener)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             errors.append(error)
 
     thread = threading.Thread(target=respond, daemon=True)

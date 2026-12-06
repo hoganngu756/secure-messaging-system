@@ -1,25 +1,4 @@
-"""Direct, authenticated and encrypted session between two clients.
-
-Handshake, after the server has given both clients the same SID. A is the
-initiator, B the responder; each message is one frame (common/framing.py):
-
-  1. A -> B: KE1 = pack_fields("KE1", sid, A, B, N_a, X)
-  2. B -> A: KE2 = pack_fields("KE2", N_b, Y, Sig_B("peer-KE2", T))
-  3. A -> B: KE3 = pack_fields("KE3", Sig_A("peer-KE3", T),
-                               HMAC(mac_a2b, "confirm-A" || T))
-  4. B -> A: HMAC(mac_b2a, "confirm-B" || T)
-
-where T = sid, A, B, N_a, N_b, X, Y and the keys are
-derive_session_keys(g^(xy), sid, N_a, N_b). Both signatures cover the SID and
-both identities, so the key belongs to this pair and this logical session.
-RSA only signs; the secret comes from Diffie-Hellman and the server never sees it.
-
-After the handshake both sides switch the same TCP connection to records
-(common/records.py) at epoch 0. The responder owns the session's exposed
-endpoint: it keeps listening there, scores the traffic it sees and moves the
-session to a new endpoint on a schedule or when the risk is high
-(client/mtd/migration.py).
-"""
+"""Direct, authenticated and encrypted session between two clients."""
 
 import hmac
 import logging
@@ -57,13 +36,12 @@ logger = logging.getLogger(__name__)
 
 MAX_HANDSHAKE_FRAME = 4096
 ATTEMPT_TIMEOUT_S = 10.0
-"""Longest a single handshake attempt may take, within the handshake window."""
 ACCEPT_POLL_S = 0.2
 CLOSE_SEND_TIMEOUT_S = 1.0
 SEND_WAIT_MARGIN_S = 2.0
 
 _LABEL_KE1, _LABEL_KE2, _LABEL_KE3 = b"KE1", b"KE2", b"KE3"
-_SIG_KE2, _SIG_KE3 = b"peer-KE2", b"peer-KE3"
+_SIG_KE1, _SIG_KE2 = b"peer-KE1", b"peer-KE2"
 _CONFIRM_A, _CONFIRM_B = b"confirm-A", b"confirm-B"
 
 _used_sids: set[bytes] = set()
@@ -76,7 +54,6 @@ def _sid_used(sid: bytes) -> bool:
 
 
 def _mark_sid_used(sid: bytes) -> bool:
-    """Mark ``sid`` used; return False if it already was."""
     with _used_lock:
         if sid in _used_sids:
             return False
@@ -104,12 +81,7 @@ _HANDSHAKE_ERRORS = (HandshakeError, FramingError, EncodingError, KeyLoadError, 
 
 
 class PeerSession:
-    """One session with one peer, identified by a server-approved SID.
-
-    send() and recv() may run on different threads, and close() may be called
-    from any thread at any time. recv() is the only reader of the connection;
-    it handles migration records itself and returns only DATA and CLOSE.
-    """
+    """One session with one peer, identified by a server-approved SID."""
 
     def __init__(
         self,
@@ -126,9 +98,8 @@ class PeerSession:
         self.private_key = private_key
         self.state = SessionState.HANDSHAKE
         self.notify: Callable[[str], None] | None = None
-        """Optional callback for status lines (the CLI sets it)."""
 
-        self.role: str | None = None  # "a" (initiator) or "b" (responder)
+        self.role: str | None = None
         self.keys: SessionKeys | None = None
         self.epoch = 0
         self.endpoint: Endpoint | None = None
@@ -142,12 +113,12 @@ class PeerSession:
         self.guard: EndpointGuard | None = None
 
         self._closed = threading.Event()
-        self._lock = threading.Lock()  # guards sock, channel, epoch, keys, guard, _switching
+        self._lock = threading.Lock()
         self._can_send = threading.Condition(self._lock)
         self._switching = False
         self._attempt_sock: socket.socket | None = None
 
-    # Handshake
+    # peer handshake
 
     def connect_as_initiator(self, endpoint: Endpoint) -> None:
         """Connect to the responder and run the signed DH handshake.
@@ -174,15 +145,19 @@ class PeerSession:
         self._establish(sock, keys, endpoint)
 
     def _run_initiator(self, sock: socket.socket, peer_key: Any, deadline: float) -> SessionKeys:
+        # authenticate the responder
         a, b = self.my_id.encode("ascii"), self.peer_id.encode("ascii")
         n_a = prng.new_nonce(self.private_key)
         x = prng.new_dh_exponent(DH_P, self.private_key)
         x_bytes = handshake.dh_public(DH_G, DH_P, x).to_bytes(DH_VALUE_LEN, "big")
+        first = (self.sid, a, b, n_a, x_bytes)
+        signature = handshake.sign(self.private_key, _SIG_KE1, *first)
         sock.settimeout(ATTEMPT_TIMEOUT_S)
-        send_frame(sock, pack_fields(_LABEL_KE1, self.sid, a, b, n_a, x_bytes))
+        send_frame(sock, pack_fields(_LABEL_KE1, *first, signature))
 
-        label, n_b, y_bytes, signature = _recv_fields(sock, deadline, 4)
-        if label != _LABEL_KE2 or len(n_b) != NONCE_LEN or len(signature) > MAX_SIGNATURE_LEN:
+        label, sid, n_b, y_bytes, signature = _recv_fields(sock, deadline, 5)
+        if (label != _LABEL_KE2 or not hmac.compare_digest(sid, self.sid)
+                or len(n_b) != NONCE_LEN or len(signature) > MAX_SIGNATURE_LEN):
             raise HandshakeError("malformed KE2")
         y = _dh_value(y_bytes)
         transcript = (self.sid, a, b, n_a, n_b, x_bytes, y_bytes)
@@ -191,9 +166,8 @@ class PeerSession:
         shared = pow(y, x, DH_P).to_bytes(DH_VALUE_LEN, "big")
         keys = kdf.derive_session_keys(shared, self.sid, n_a, n_b)
         packed = pack_fields(*transcript)
-        my_signature = handshake.sign(self.private_key, _SIG_KE3, *transcript)
         confirm_a = handshake.key_confirmation(keys.mac_a2b, _CONFIRM_A + packed)
-        send_frame(sock, pack_fields(_LABEL_KE3, my_signature, confirm_a))
+        send_frame(sock, pack_fields(_LABEL_KE3, confirm_a))
 
         received = recv_frame(DeadlineSocket(sock, deadline), MAX_HANDSHAKE_FRAME)
         expected = handshake.key_confirmation(keys.mac_b2a, _CONFIRM_B + packed)
@@ -248,17 +222,18 @@ class PeerSession:
         raise HandshakeError(f"no valid handshake within the window ({last_error})")
 
     def _run_responder(self, sock: socket.socket, peer_key: Any, deadline: float) -> SessionKeys:
+        # authenticate the approved initiator
         a, b = self.peer_id.encode("ascii"), self.my_id.encode("ascii")
-        label, sid, a_field, b_field, n_a, x_bytes = _recv_fields(sock, deadline, 6)
-        # 1. The SID and the pair must be the ones the server approved, and unused.
-        if label != _LABEL_KE1 or len(sid) != SID_LEN or len(n_a) != NONCE_LEN:
+        label, sid, a_field, b_field, n_a, x_bytes, signature = _recv_fields(sock, deadline, 7)
+        if (label != _LABEL_KE1 or len(sid) != SID_LEN or len(n_a) != NONCE_LEN
+                or len(signature) > MAX_SIGNATURE_LEN):
             raise HandshakeError("malformed KE1")
         if not hmac.compare_digest(sid, self.sid) or a_field != a or b_field != b:
             raise HandshakeError("KE1 is not for the session the server approved")
         if _sid_used(sid):
             raise HandshakeError("SID already used")
-        # 2. Range-check the DH value before using it.
         x = _dh_value(x_bytes)
+        handshake.verify(peer_key, signature, _SIG_KE1, sid, a, b, n_a, x_bytes)
 
         n_b = prng.new_nonce(self.private_key)
         y = prng.new_dh_exponent(DH_P, self.private_key)
@@ -266,21 +241,18 @@ class PeerSession:
         transcript = (self.sid, a, b, n_a, n_b, x_bytes, y_bytes)
         signature = handshake.sign(self.private_key, _SIG_KE2, *transcript)
         sock.settimeout(ATTEMPT_TIMEOUT_S)
-        send_frame(sock, pack_fields(_LABEL_KE2, n_b, y_bytes, signature))
+        send_frame(sock, pack_fields(_LABEL_KE2, self.sid, n_b, y_bytes, signature))
 
-        label, peer_signature, confirm_a = _recv_fields(sock, deadline, 3)
-        if label != _LABEL_KE3 or len(peer_signature) > MAX_SIGNATURE_LEN:
+        label, confirm_a = _recv_fields(sock, deadline, 2)
+        if label != _LABEL_KE3:
             raise HandshakeError("malformed KE3")
-        handshake.verify(peer_key, peer_signature, _SIG_KE3, *transcript)
 
-        # 3. Key confirmation, in both directions.
         shared = pow(x, y, DH_P).to_bytes(DH_VALUE_LEN, "big")
         keys = kdf.derive_session_keys(shared, self.sid, n_a, n_b)
         packed = pack_fields(*transcript)
         expected = handshake.key_confirmation(keys.mac_a2b, _CONFIRM_A + packed)
         if not hmac.compare_digest(confirm_a, expected):
             raise HandshakeError("wrong key confirmation from the peer")
-        # 4. Only now is the SID used up.
         if not _mark_sid_used(self.sid):
             raise HandshakeError("SID already used")
         send_frame(sock, handshake.key_confirmation(keys.mac_b2a, _CONFIRM_B + packed))
@@ -310,15 +282,14 @@ class PeerSession:
             self.channel = self._new_channel(sock, 0)
             self.state = SessionState.ESTABLISHED
             self._attempt_sock = None
-        if self.role == "b" and listener is not None and self.config["mtd"].get("enabled", True):
-            # The CLI closes its listener once we return; a duplicate keeps the
-            # endpoint open so this side can watch it and accept migrations.
-            self.guard = EndpointGuard(listener.dup(), self)
-            self.guard.start()
-            self.migrator.start()
+            if self.role == "b" and listener is not None and self.config["mtd"].get("enabled", True):
+                self.guard = EndpointGuard(listener.dup(), self)
+                self.guard.start()
+                self.migrator.start()
+        if self.guard is not None:
             self._say(f"[mtd] chat endpoint {endpoint[0]}:{endpoint[1]} (epoch 0)")
 
-    # Records
+    # protected chat records
 
     def _new_channel(self, sock: socket.socket, epoch: int, keys: SessionKeys | None = None,
                      ) -> RecordChannel:
@@ -328,11 +299,7 @@ class PeerSession:
         return RecordChannel(sock, send_keys=send_keys, recv_keys=recv_keys, epoch=epoch)
 
     def send(self, plaintext: bytes, msg_type: MsgType = MsgType.DATA) -> None:
-        """Seal and send one record, then advance the send sequence number.
-
-        Waits while a migration is switching endpoints, so no record is sent on
-        a connection that is about to close.
-        """
+        """Seal and send one record, then advance the send sequence number."""
         wait = self.config["timeouts"]["migration_attempt_s"] + SEND_WAIT_MARGIN_S
         with self._can_send:
             if not self._can_send.wait_for(
@@ -342,20 +309,13 @@ class PeerSession:
             if self._closed.is_set() or self.channel is None:
                 raise RecordError("session is closed")
             channel = self.channel
-            # Sent under the lock so it cannot interleave with a channel switch.
             channel.send(msg_type, plaintext)
-
-    def _send_control(self, channel: RecordChannel, msg_type: MsgType, payload: bytes) -> None:
-        """Send a migration record on ``channel``, ignoring the switching gate."""
-        channel.send(msg_type, payload)
 
     def recv(self) -> tuple[MsgType, bytes]:
         """Receive and open the next record, returning (msg_type, plaintext).
 
         A record that fails verification is rejected with RecordError and does
-        not advance the receive sequence number; the connection is then unusable
-        and the caller ends the session. Migration records are handled here and
-        never returned.
+        not advance the receive sequence number.
         """
         while True:
             with self._lock:
@@ -368,7 +328,7 @@ class PeerSession:
                 with self._lock:
                     replaced = self.channel is not channel
                 if replaced and not self._closed.is_set():
-                    continue  # the old connection was closed by a migration
+                    continue
                 if isinstance(error, RecordError):
                     self.monitor.record("failed_checks", 1)
                 raise
@@ -389,33 +349,43 @@ class PeerSession:
                 logger.info("migration message rejected: %s", error)
                 self.monitor.record("failed_checks", 1)
 
-    # Used by the migrator
+    # migration state
 
     def begin_switch(self) -> None:
-        """Stop application sends until end_switch()."""
         with self._lock:
+            if self._closed.is_set():
+                raise MigrationError("session closed during migration")
             self._switching = True
+            self.state = SessionState.MIGRATING
 
     def end_switch(self) -> None:
         with self._can_send:
             self._switching = False
+            if not self._closed.is_set() and self.state is SessionState.MIGRATING:
+                self.state = SessionState.ESTABLISHED
             self._can_send.notify_all()
 
     def switch_to(self, sock: socket.socket, channel: RecordChannel, keys: SessionKeys,
                   endpoint: Endpoint, guard: "EndpointGuard | None") -> None:
-        """Make ``channel`` the session's connection and close the old one."""
-        with self._can_send:
-            old_sock, old_guard = self.sock, self.guard
-            self.sock, self.channel, self.keys = sock, channel, keys
-            self.epoch, self.endpoint = channel.epoch, endpoint
-            if guard is not None:
-                self.guard = guard
-            self._switching = False
-            self._can_send.notify_all()
         sock.settimeout(None)
-        for old in (old_sock,):
-            if old is not None and old is not sock:
-                _shutdown(old)
+        with self._can_send:
+            closed = self._closed.is_set()
+            if not closed:
+                old_sock, old_guard = self.sock, self.guard
+                self.sock, self.channel, self.keys = sock, channel, keys
+                self.epoch, self.endpoint = channel.epoch, endpoint
+                self.state = SessionState.ESTABLISHED
+                if guard is not None:
+                    self.guard = guard
+                self._switching = False
+                self._can_send.notify_all()
+        if closed:
+            _shutdown(sock)
+            if guard is not None:
+                guard.close()
+            raise MigrationError("session closed during migration")
+        if old_sock is not None and old_sock is not sock:
+            _shutdown(old_sock)
         if guard is not None and old_guard is not None and old_guard is not guard:
             old_guard.close()
 
@@ -435,26 +405,23 @@ class PeerSession:
             except Exception:
                 logger.exception("notify callback failed")
 
-    # Ending
-
     def close(self) -> None:
         """Send CLOSE if possible, close the socket and set state to CLOSED."""
-        if self._closed.is_set():
-            return
-        with self._lock:
+        with self._can_send:
+            if self._closed.is_set():
+                return
             channel, sock = self.channel, self.sock
             established = self.state in (SessionState.ESTABLISHED, SessionState.MIGRATING)
+            self._closed.set()
+            self.state = SessionState.CLOSED
+            self._can_send.notify_all()
+        self.migrator.stop()
         if established and channel is not None and sock is not None:
             try:
                 sock.settimeout(CLOSE_SEND_TIMEOUT_S)
                 channel.send(MsgType.CLOSE, b"")
             except (OSError, RecordError):
                 pass
-        with self._can_send:
-            self._closed.set()
-            self.state = SessionState.CLOSED
-            self._can_send.notify_all()
-        self.migrator.stop()
         for target in (sock, self._attempt_sock):
             if target is not None:
                 _shutdown(target)

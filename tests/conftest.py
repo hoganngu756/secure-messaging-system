@@ -188,16 +188,12 @@ def server(start):
     return start()
 
 
-# Real peer sessions
-
-
 @pytest.fixture
 def peer_config(config):
-    """Config for real peer sessions: free ports and fast, frequent migration."""
     from tests.peer_helpers import free_pool
 
     config["mtd"]["endpoint_pool"] = free_pool()
-    config["mtd"]["migration_interval_s"] = 3600  # tests migrate explicitly
+    config["mtd"]["migration_interval_s"] = 3600
     config["mtd"]["migration_jitter_s"] = 0
     config["mtd"]["cooldown_s"] = 0
     config["mtd"]["max_migrations_per_minute"] = 100

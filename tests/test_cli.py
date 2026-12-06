@@ -376,7 +376,6 @@ def test_failed_handshake_reports_end(server, user, states, wait_until, failing)
 
 
 def test_failed_real_handshake_is_handled(server, user, private_keys, server_config):
-    # bob's listener is a fake, so alice's real PeerSession cannot connect.
     bob = user("bob")
     out = Output()
     alice = Client(server_config, "alice", private_keys["alice"], out=out)

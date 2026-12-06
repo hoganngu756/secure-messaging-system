@@ -1,16 +1,7 @@
 """Random values: PRNG output mixed through HMAC.
 
-The project forbids a CSPRNG, so the only source of randomness is Python's
-standard ``random`` module (Mersenne Twister), seeded from the clock and the
-process ID. That generator is predictable once enough of its output is seen,
-so its output never leaves the host directly. Each value is instead
-
-    HMAC-SHA-256(K_local, prng_output || counter || time_ns || block)
-
-where K_local is derived from the host's RSA private key. Hosts are assumed
-uncompromised, so an attacker who could predict the PRNG still cannot compute
-the result without K_local. The counter and timestamp keep values distinct
-across calls and restarts.
+The HMAC key is derived from the host's RSA private key, so a weak or observed
+PRNG alone does not reveal the output.
 """
 
 import hashlib
@@ -30,7 +21,6 @@ _LOCAL_KEY_LABEL = b"local-prng-key"
 _PRNG_BYTES = 32
 _BLOCK_LEN = hashlib.sha256().digest_size
 DH_EXPONENT_LEN = 40
-"""Bytes in a DH exponent (320 bits, above twice the 112-bit group strength)."""
 
 _lock = threading.Lock()
 _generator = random.Random(time.time_ns() ^ (os.getpid() << 32))
@@ -38,7 +28,6 @@ _counter = 0
 
 
 def _local_key(host_key: RSAPrivateKey) -> bytes:
-    """Return K_local = SHA-256(label || d) for ``host_key``."""
     d = host_key.private_numbers().d
     secret = d.to_bytes((d.bit_length() + 7) // 8, "big")
     return hashlib.sha256(pack_fields(_LOCAL_KEY_LABEL, secret)).digest()

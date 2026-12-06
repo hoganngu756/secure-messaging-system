@@ -278,26 +278,26 @@ def _peer_demo(func: Any, success: str, failure: str) -> int:
     return _report(defended, success if defended else failure)
 
 
-def tamper(target: str | None = None) -> int:
-    """Modify a chat record in transit; the receiver must reject its tag."""
+def tamper() -> int:
+    """Modify a record in transit; the receiver must reject its tag."""
     return _peer_demo(peer_attacks.tamper, "bob refused the modified record",
                       "bob accepted a modified record")
 
 
-def replay_record(target: str | None = None) -> int:
-    """Resend a captured chat record; the receiver must reject its sequence number."""
+def replay_record() -> int:
+    """Resend a captured record; the receiver must reject its sequence number."""
     return _peer_demo(peer_attacks.replay_record, "bob refused the replayed record",
                       "bob accepted a replayed record")
 
 
-def fabricate(target: str | None = None) -> int:
-    """Inject a made-up chat record; the receiver must reject its tag."""
+def fabricate() -> int:
+    """check rejection of a forged chat record"""
     return _peer_demo(peer_attacks.fabricate, "bob refused the forged record",
                       "bob accepted a forged record")
 
 
-def sniff(target: str | None = None) -> int:
-    """Capture a chat on the wire; no message text may appear in it."""
+def sniff() -> int:
+    """check captured traffic for plaintext"""
     return _peer_demo(peer_attacks.sniff, "the capture held no plaintext",
                       "plaintext was visible on the wire")
 
@@ -311,12 +311,6 @@ def flood(target: str) -> int:
                    else "the endpoint stayed open under the flood")
 
 
-def mtd_demo(target: str | None = None) -> int:
-    """Show scheduled migration, risk-triggered migration and reduced tracking."""
-    return _peer_demo(peer_attacks.mtd_demo, "all three MTD checks held",
-                      "an MTD check failed (see above)")
-
-
 COMMANDS = {
     "replay-login": replay_login,
     "wrong-key": wrong_key,
@@ -325,10 +319,8 @@ COMMANDS = {
     "fabricate": fabricate,
     "sniff": sniff,
     "flood": flood,
-    "mtd-demo": mtd_demo,
 }
-LOCAL_DEMOS = (tamper, replay_record, fabricate, sniff, mtd_demo)
-"""Attacks that run their own alice-bob session and need no --target."""
+LOCAL_DEMOS = (tamper, replay_record, fabricate, sniff)
 
 
 def build_parser() -> argparse.ArgumentParser:

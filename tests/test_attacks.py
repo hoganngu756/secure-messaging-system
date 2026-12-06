@@ -225,7 +225,7 @@ def test_missing_key_file(run, target, tmp_path):
 def test_parser_lists_every_command():
     assert list(COMMANDS) == [
         "replay-login", "wrong-key", "tamper", "replay-record", "fabricate", "sniff",
-        "flood", "mtd-demo",
+        "flood",
     ]
     help_text = build_parser().format_help()
     assert all(name in help_text for name in COMMANDS)
@@ -241,7 +241,6 @@ def test_parser_lists_every_command():
         ("replay-record", set()),
         ("fabricate", set()),
         ("sniff", set()),
-        ("mtd-demo", set()),
     ],
 )
 def test_options_per_command(command, flags):

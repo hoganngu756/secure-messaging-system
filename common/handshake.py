@@ -27,12 +27,7 @@ def dh_public(g: int, p: int, exponent: int) -> int:
 
 
 def check_dh_value(y: int, p: int) -> None:
-    """Require 1 < y < p - 1; raise HandshakeError otherwise.
-
-    This rejects 0, 1 and p - 1, the values that would force the shared secret
-    into a tiny set. p is a safe prime, so every other value lies in a subgroup
-    of order q or 2q, where q = (p - 1) / 2 is prime.
-    """
+    """Require 1 < y < p - 1; raise HandshakeError otherwise."""
     if not isinstance(y, int) or isinstance(y, bool) or not 1 < y < p - 1:
         raise HandshakeError("DH value out of range")
 

@@ -304,8 +304,7 @@ class Client:
         session = self._session_factory(
             self.config, self.uid, approval.peer_id, approval.sid, self.private_key
         )
-        if hasattr(session, "notify"):
-            session.notify = self._say  # migration and risk status lines
+        session.notify = self._say
         with self._lock:
             abandoned = chat.ended
             if not abandoned:

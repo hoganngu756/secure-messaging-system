@@ -1,14 +1,14 @@
-"""Handshake helpers and the client-to-client signed DH handshake."""
 
 import socket
 import threading
+import time
 
 import pytest
 
 from client.peer_session import PeerSession
 from common import handshake, kdf, prng
 from common.constants import DH_G, DH_P, SessionState
-from common.encoding import pack_fields
+from common.encoding import pack_fields, unpack_fields
 from common.framing import recv_frame, send_frame
 from common.handshake import HandshakeError
 from tests.peer_helpers import free_endpoint, new_sid, run_pair
@@ -33,7 +33,7 @@ def test_sign_and_verify(private_keys, reference_helpers):
     handshake.verify(key.public_key(), signature, b"a", b"b")
     reference_helpers.verify(key.public_key(), signature, b"a", b"b")
     with pytest.raises(HandshakeError):
-        handshake.verify(key.public_key(), signature, b"ab")  # field boundaries matter
+        handshake.verify(key.public_key(), signature, b"ab")
     with pytest.raises(HandshakeError):
         handshake.verify(private_keys["bob"].public_key(), signature, b"a", b"b")
 
@@ -66,7 +66,6 @@ def test_handshake_establishes_matching_keys(peer_config, private_keys):
 
 
 def test_each_session_gets_fresh_keys(peer_config, private_keys):
-    """Two sessions between the same users get independent keys (fresh DH and nonces)."""
     first = run_pair(peer_config, private_keys)
     for session in first:
         session.close()
@@ -79,7 +78,6 @@ def test_each_session_gets_fresh_keys(peer_config, private_keys):
 
 
 def test_impersonator_is_rejected(peer_config, private_keys):
-    """mallory claims to be alice but can only sign with her own key."""
     sid = new_sid()
     endpoint = free_endpoint()
     listener = socket.create_server(endpoint)
@@ -100,7 +98,6 @@ def test_impersonator_is_rejected(peer_config, private_keys):
 
 
 def test_initiator_rejects_a_fake_responder(peer_config, private_keys):
-    """mallory answers at bob's endpoint; alice must notice the signature is not bob's."""
     sid = new_sid()
     endpoint = free_endpoint()
     listener = socket.create_server(endpoint)
@@ -118,7 +115,6 @@ def test_initiator_rejects_a_fake_responder(peer_config, private_keys):
 
 
 def test_sid_not_burned_by_copied_first_message(peer_config, private_keys):
-    """A replayed or copied KE1 fails, but alice can still connect afterwards."""
     sid = new_sid()
     endpoint = free_endpoint()
     listener = socket.create_server(endpoint)
@@ -128,12 +124,12 @@ def test_sid_not_burned_by_copied_first_message(peer_config, private_keys):
         target=lambda: _catch(result, bob.accept_as_responder, listener), daemon=True
     )
     thread.start()
-    # An attacker who saw a KE1 for this SID sends a copy and cannot finish.
-    copied = pack_fields(b"KE1", sid, b"alice", b"bob", b"n" * 16,
-                         (5).to_bytes(256, "big"))
+    fields = (sid, b"alice", b"bob", b"n" * 16, (5).to_bytes(256, "big"))
+    signature = handshake.sign(private_keys["alice"], b"peer-KE1", *fields)
+    copied = pack_fields(b"KE1", *fields, signature)
     with socket.create_connection(endpoint) as sock:
         send_frame(sock, copied)
-        recv_frame(sock, 4096)  # bob's KE2; the attacker cannot sign KE3
+        recv_frame(sock, 4096)
     alice = PeerSession(peer_config, "alice", "bob", sid, private_keys["alice"])
     alice.connect_as_initiator(endpoint)
     thread.join(10)
@@ -147,7 +143,6 @@ def test_sid_not_burned_by_copied_first_message(peer_config, private_keys):
 
 
 def test_third_user_cannot_use_another_pairs_sid(peer_config, private_keys):
-    """carol, with her own valid key, cannot join the session the server set up for alice."""
     sid = new_sid()
     endpoint = free_endpoint()
     listener = socket.create_server(endpoint)
@@ -176,8 +171,82 @@ def test_used_sid_cannot_be_used_again(peer_config, private_keys):
         run_pair(peer_config, private_keys, sid=sid)
 
 
+def test_peer_handshake_signs_the_first_message(peer_config, private_keys, monkeypatch):
+    import client.peer_session as peer_module
+
+    frames = []
+    original = peer_module.send_frame
+
+    def capture(sock, payload):
+        frames.append(payload)
+        original(sock, payload)
+
+    monkeypatch.setattr(peer_module, "send_frame", capture)
+    alice, bob = run_pair(peer_config, private_keys)
+    try:
+        first = unpack_fields(frames[0])
+        assert first[:4] == [b"KE1", alice.sid, b"alice", b"bob"]
+        assert len(first) == 7
+        handshake.verify(private_keys["alice"].public_key(), first[-1],
+                         b"peer-KE1", *first[1:-1])
+        second = unpack_fields(frames[1])
+        assert second[:2] == [b"KE2", alice.sid]
+        assert len(second) == 5
+        assert len(unpack_fields(frames[2])) == 2
+        assert alice.keys == bob.keys
+    finally:
+        alice.close()
+        bob.close()
+
+
+@pytest.mark.parametrize("attempt", ["unsigned", "forged", "modified"])
+def test_bad_first_signature_is_rejected_before_dh(peer_config, private_keys, monkeypatch,
+                                                  attempt):
+    fields = [new_sid(), b"alice", b"bob", b"n" * 16, (5).to_bytes(256, "big")]
+    signature = handshake.sign(private_keys["alice"], b"peer-KE1", *fields)
+    if attempt == "forged":
+        signature = handshake.sign(private_keys["mallory"], b"peer-KE1", *fields)
+    elif attempt == "modified":
+        fields[3] = b"m" * 16
+    payload = pack_fields(b"KE1", *fields, *([] if attempt == "unsigned" else [signature]))
+    bob = PeerSession(peer_config, "bob", "alice", fields[0], private_keys["bob"])
+
+    def unexpected_dh(*args):
+        pytest.fail("generated a DH response before authenticating the initiator")
+
+    monkeypatch.setattr(prng, "new_dh_exponent", unexpected_dh)
+    sender, receiver = socket.socketpair()
+    try:
+        send_frame(sender, payload)
+        with pytest.raises(HandshakeError):
+            bob._run_responder(receiver, private_keys["alice"].public_key(),
+                               time.monotonic() + 1)
+    finally:
+        sender.close()
+        receiver.close()
+
+
+def test_initiator_rejects_changed_sid_in_second_message(peer_config, private_keys,
+                                                        monkeypatch):
+    import client.peer_session as peer_module
+
+    original = peer_module.send_frame
+
+    def alter_sid(sock, payload):
+        fields = unpack_fields(payload)
+        if fields[0] == b"KE2":
+            fields[1] = b"wrong-session-id"
+            payload = pack_fields(*fields)
+        original(sock, payload)
+
+    monkeypatch.setattr(peer_module, "send_frame", alter_sid)
+    peer_config["timeouts"]["handshake_window_s"] = 1
+    with pytest.raises(HandshakeError):
+        run_pair(peer_config, private_keys)
+
+
 def _catch(errors, func, *args):
     try:
         func(*args)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         errors.append(error)

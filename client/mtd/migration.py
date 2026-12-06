@@ -1,15 +1,9 @@
-"""Moving an established session to a new endpoint.
-
-The responder of a session owns its exposed endpoint (the one the server gave
-the initiator). An EndpointGuard keeps listening there: every connection that
-arrives is counted for the RiskMonitor and, unless it is the peer resuming a
-migration, rejected. A scheduler on the owner migrates on a jittered interval,
-sooner while the risk is elevated, and at once when it is high.
-"""
+"""Moving an established session to a new endpoint."""
 
 import hmac
 import logging
 import queue
+import select
 import socket
 import struct
 import threading
@@ -35,15 +29,13 @@ logger = logging.getLogger(__name__)
 EPOCH_LEN = 4
 PORT_LEN = 2
 FIRST_RECORD_S = 2.0
-"""Time an unauthenticated connection has to send a valid first record."""
 MAX_FIRST_RECORD = 256
-DEFAULT_MAX_UNAUTHENTICATED = 16
 ACCEPT_POLL_S = 0.2
 _RESUME, _RESUME_OK = b"resume", b"resume-ok"
 
 
 class MigrationError(Exception):
-    """Raised when a migration message is invalid or a migration fails."""
+    """migration failure"""
 
 
 def _epoch_bytes(epoch: int) -> bytes:
@@ -51,7 +43,6 @@ def _epoch_bytes(epoch: int) -> bytes:
 
 
 def encode_mig_req(epoch: int, endpoint: Endpoint, nonce: bytes) -> bytes:
-    """MIG_REQ payload: the new epoch, the endpoint the sender listens on, its nonce."""
     host, port = endpoint
     return pack_fields(_epoch_bytes(epoch), host.encode("ascii"), port.to_bytes(PORT_LEN, "big"),
                        nonce)
@@ -82,21 +73,89 @@ def decode_mig_ack(payload: bytes) -> tuple[int, bytes]:
 
 
 def next_keys(keys: SessionKeys, sid: bytes, epoch: int, n_1: bytes, n_2: bytes) -> SessionKeys:
-    """Ratchet: K(e+1) from K(e)'s migration key and both nonces."""
     return kdf.derive_session_keys(kdf.ratchet(keys.migration, epoch, n_1, n_2), sid, n_1, n_2)
 
 
 def resume_proof(keys: SessionKeys, label: bytes, sid: bytes, epoch: int, n_1: bytes,
                  n_2: bytes) -> bytes:
-    """HMAC proof that the sender holds K(e+1) for this session, epoch and nonces."""
     return handshake.key_confirmation(
         keys.migration, pack_fields(label, sid, _epoch_bytes(epoch), n_1, n_2)
     )
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise MigrationError("migration deadline expired")
+    return remaining
+
+
+def _send_until(channel: RecordChannel, msg_type: MsgType, payload: bytes,
+                deadline: float) -> None:
+    # bound a migration send by the attempt deadline
+    channel.sock.settimeout(_remaining(deadline))
+    try:
+        channel.send(msg_type, payload)
+    finally:
+        try:
+            channel.sock.settimeout(None)
+        except OSError:
+            pass
+
+
+def _send_decision(channel: RecordChannel, epoch: int, nonce: bytes, decision: bytes,
+                   deadline: float) -> None:
+    _send_until(channel, MsgType.MIG_ACK, pack_fields(_epoch_bytes(epoch), nonce, decision),
+                deadline)
+
+
+def _check_candidate(sock: socket.socket) -> None:
+    # reject a failed replacement before committing
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if readable:
+            raise MigrationError("replacement closed or sent data before commit")
+        sock.settimeout(None)
+    except (OSError, ValueError) as error:
+        raise MigrationError("replacement closed before commit") from error
+
+
+def _recv_decision(channel: RecordChannel, epoch: int, nonce: bytes, deadline: float,
+                   pending: "_Pending | None" = None) -> bytes:
+    # wait without consuming an incomplete original-channel record
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (pending is not None and pending.done.is_set()):
+            raise MigrationError("migration deadline expired")
+        try:
+            readable, _, _ = select.select([channel.sock], [], [], min(remaining, 0.02))
+        except (OSError, ValueError) as error:
+            raise MigrationError("original channel closed during migration") from error
+        if not readable:
+            continue
+        header = channel.sock.recv(HEADER_LEN, socket.MSG_PEEK)
+        if not header:
+            raise FramingError("original channel closed during migration")
+        if len(header) == HEADER_LEN:
+            msg_type, _, _, length = struct.unpack(HEADER_FORMAT, header)
+            if msg_type != MsgType.MIG_ACK or length > MAX_FIRST_RECORD:
+                raise MigrationError("handoff decision was not received")
+            record = channel.sock.recv(HEADER_LEN + length + TAG_LEN, socket.MSG_PEEK)
+            if len(record) == HEADER_LEN + length + TAG_LEN:
+                _, payload = channel.recv()
+                try:
+                    received_epoch, received_nonce, decision = unpack_fields(payload)
+                except (ValueError, EncodingError) as error:
+                    raise MigrationError("malformed handoff decision") from error
+                if (received_epoch != _epoch_bytes(epoch)
+                        or not hmac.compare_digest(received_nonce, nonce)):
+                    raise MigrationError("handoff decision is for another attempt")
+                return decision
+        time.sleep(min(0.01, remaining))
+
+
 @dataclass(eq=False)
 class _Pending:
-    """A migration this side started and is waiting to complete."""
 
     epoch: int
     endpoint: Endpoint
@@ -108,20 +167,13 @@ class _Pending:
     arrived: "queue.Queue[tuple[socket.socket, RecordChannel]]" = field(default_factory=queue.Queue)
     done: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
-    status: str = "waiting"  # waiting, completing, done, failed
+    status: str = "waiting"
     guard: "EndpointGuard | None" = None
+    candidate: socket.socket | None = None
 
 
 class EndpointGuard:
-    """Listens on an exposed endpoint, feeding the monitor and accepting RESUMEs.
-
-    Each connection gets FIRST_RECORD_S to send a valid RESUME record for the
-    pending migration of this endpoint. Anything else (no pending migration,
-    garbage, a wrong tag, an old epoch, silence) is closed and counted as a
-    failed check. At most max_unauthenticated connections are kept open at once;
-    beyond that new ones are closed at once, so a flood cannot exhaust memory or
-    threads.
-    """
+    """monitor the exposed chat endpoint"""
 
     def __init__(self, listener: socket.socket, session: "PeerSession",
                  pending: _Pending | None = None) -> None:
@@ -129,8 +181,7 @@ class EndpointGuard:
         self.session = session
         self.pending = pending
         self.endpoint: Endpoint = listener.getsockname()[:2]
-        self.max_open = int(session.config["mtd"].get("max_unauthenticated",
-                                                      DEFAULT_MAX_UNAUTHENTICATED))
+        self.max_open = int(session.config["mtd"]["max_unauthenticated"])
         self._open = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -144,14 +195,11 @@ class EndpointGuard:
             return self._open
 
     def close(self) -> None:
-        """Stop listening; once this returns the endpoint refuses connections."""
         self._stop.set()
         try:
-            self.listener.shutdown(socket.SHUT_RDWR)  # wakes a blocked accept()
+            self.listener.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        if self._thread.is_alive() and self._thread is not threading.current_thread():
-            self._thread.join(2 * ACCEPT_POLL_S + 0.5)
         try:
             self.listener.close()
         except OSError:
@@ -213,7 +261,12 @@ class EndpointGuard:
         if msg_type is not MsgType.RESUME or not hmac.compare_digest(payload, expected):
             raise MigrationError("not a valid RESUME")
         channel.recv_seq = 1
-        pending.arrived.put((sock, channel))
+        with pending.lock:
+            if (pending.status != "waiting" or self._stop.is_set()
+                    or time.monotonic() >= pending.deadline):
+                raise MigrationError("migration is no longer pending")
+            pending.status = "completing"
+            pending.arrived.put((sock, channel))
         return True
 
 
@@ -232,11 +285,7 @@ class Migrator:
     If the attempt does not complete within 5 s (migration_attempt_s), the old
     endpoint and epoch are left unchanged.
 
-    E' travels only inside an encrypted, MACed record of the current epoch, so
-    someone who knows the old endpoint learns nothing about the new one from the
-    migration. The first message at E' is a record of epoch e+1 under fresh keys:
-    it carries no SID, user ID or value seen before, so it cannot be linked to
-    the old connection by its content either.
+    small addition: ready and commit over the old channel before switching
     """
 
     def __init__(self, session: "PeerSession", pool: EndpointPool, config: dict[str, Any]) -> None:
@@ -247,17 +296,13 @@ class Migrator:
         self.cooldown_s = float(mtd.get("cooldown_s", 10))
         self.max_per_minute = int(mtd.get("max_migrations_per_minute", 4))
         self.attempt_s = float(config["timeouts"]["migration_attempt_s"])
-        self.migrations = 0
-        self.last_reason = ""
-        self.scheduled = True
-        """False pauses scheduled migrations; risk-triggered ones still happen."""
         self._attempts: deque[float] = deque()
         self._lock = threading.Lock()
         self._pending: _Pending | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    # Rate limits
+    # migration control
 
     def allowed_now(self) -> bool:
         """Return True if rate limits permit a migration now.
@@ -277,8 +322,6 @@ class Migrator:
         with self._lock:
             self._attempts.append(time.monotonic())
 
-    # Starting side
-
     def migrate(self, reason: str = "requested") -> bool:
         """Start a migration. Return True if the session moved.
 
@@ -291,6 +334,7 @@ class Migrator:
         if not self.allowed_now():
             return False
         self._note_attempt()
+        deadline = time.monotonic() + self.attempt_s
         channel, keys, epoch, current = session.current()
         listener, endpoint = self._listen(exclude=current)
         if listener is None:
@@ -298,31 +342,26 @@ class Migrator:
             return False
 
         pending = _Pending(epoch + 1, endpoint, prng.new_nonce(session.private_key),
-                           time.monotonic() + self.attempt_s)
+                           deadline)
         guard = EndpointGuard(listener, session, pending)
         pending.guard = guard
         guard.start()
         self._pending = pending
-        session.begin_switch()
-        session.state = SessionState.MIGRATING
         try:
-            channel.send(MsgType.MIG_REQ, encode_mig_req(pending.epoch, endpoint, pending.n_1))
-        except (OSError, RecordError) as error:
+            session.begin_switch()
+            _send_until(channel, MsgType.MIG_REQ,
+                        encode_mig_req(pending.epoch, endpoint, pending.n_1), deadline)
+        except (OSError, RecordError, MigrationError) as error:
             logger.info("could not send MIG_REQ: %s", error)
             self._abandon(pending, guard)
             return False
 
-        pending.done.wait(self.attempt_s + 1.0)
+        pending.done.wait(max(0.0, pending.deadline - time.monotonic()))
         with pending.lock:
-            if pending.status == "waiting":
-                pending.status = "failed"
-        pending.done.wait(self.attempt_s)  # a RESUME being completed finishes first
-        if pending.status != "done":
-            self._abandon(pending, guard)
+            succeeded = pending.status == "done"
+        if not succeeded and self._abandon(pending, guard):
             session._say(f"[mtd] migration ({reason}) failed; staying at epoch {epoch}")
             return False
-        self.migrations += 1
-        self.last_reason = reason
         session._say(
             f"[mtd] moved ({reason}) to {endpoint[0]}:{endpoint[1]}, epoch {pending.epoch}; "
             f"{current[0]}:{current[1]} closed" if current else
@@ -331,44 +370,47 @@ class Migrator:
         return True
 
     def _listen(self, exclude: Endpoint | None) -> tuple[socket.socket | None, Endpoint]:
-        random_bytes = lambda n: prng.whitened_bytes(n, self.session.private_key)  # noqa: E731
-        for _ in range(max(len(self.pool.endpoints), 1) * 2):
-            try:
-                endpoint = self.pool.pick(exclude=exclude, random_bytes=random_bytes)
-            except ValueError:
-                break
+        random_bytes = lambda n: prng.whitened_bytes(n, self.session.private_key)
+        candidates = EndpointPool([endpoint for endpoint in self.pool.endpoints
+                                   if endpoint != exclude])
+        while candidates.endpoints:
+            endpoint = candidates.pick(random_bytes=random_bytes)
             try:
                 return socket.create_server(endpoint), endpoint
             except OSError:
-                continue
+                candidates.endpoints.remove(endpoint)
         return None, ("", 0)
 
-    def _abandon(self, pending: _Pending, guard: EndpointGuard) -> None:
+    def _abandon(self, pending: _Pending, guard: EndpointGuard) -> bool:
         with pending.lock:
-            if pending.status != "done":
-                pending.status = "failed"
+            if pending.status == "done":
+                return False
+            pending.status = "failed"
+            if pending.candidate is not None:
+                try:
+                    pending.candidate.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                pending.candidate.close()
+        pending.done.set()
         guard.close()
-        while not pending.arrived.empty():
-            pending.arrived.get_nowait()[0].close()
+        while True:
+            try:
+                pending.arrived.get_nowait()[0].close()
+            except queue.Empty:
+                break
         if self._pending is pending:
             self._pending = None
-        if not self.session.closed:
-            self.session.state = SessionState.ESTABLISHED
         self.session.end_switch()
-        pending.done.set()
+        return True
 
     def handle_mig_ack(self, payload: bytes) -> None:
-        """Act on a MIG_ACK for our pending migration: ratchet, await RESUME, reply RESUME_OK.
-
-        Runs on the receive thread, which is not reading the old connection
-        meanwhile; the peer sends nothing more on it after its MIG_ACK.
-        """
         epoch, n_2 = decode_mig_ack(payload)
         pending = self._pending
         if pending is None or epoch != pending.epoch:
             raise MigrationError("MIG_ACK for no pending migration")
         session = self.session
-        _, keys, _, _ = session.current()
+        original, keys, _, _ = session.current()
         with pending.lock:
             if pending.status != "waiting":
                 raise MigrationError("MIG_ACK arrived too late")
@@ -380,31 +422,35 @@ class Migrator:
         except queue.Empty:
             raise MigrationError("no RESUME arrived at the new endpoint") from None
         with pending.lock:
-            if pending.status != "waiting":
+            if pending.status != "completing":
                 sock.close()
                 raise MigrationError("RESUME arrived after the attempt was abandoned")
-            pending.status = "completing"
+            pending.candidate = sock
         try:
-            sock.settimeout(self.attempt_s)
-            channel.send(MsgType.RESUME_OK, resume_proof(
-                pending.keys, _RESUME_OK, session.sid, epoch, pending.n_1, n_2))
-        except (OSError, RecordError) as error:
+            _send_until(channel, MsgType.RESUME_OK, resume_proof(
+                pending.keys, _RESUME_OK, session.sid, epoch, pending.n_1, n_2),
+                pending.deadline)
+            if _recv_decision(original, epoch, n_2, pending.deadline, pending) != b"ready":
+                raise MigrationError("peer abandoned the replacement connection")
+            with pending.lock:
+                if pending.status != "completing":
+                    raise MigrationError("migration was abandoned before commit")
+                _check_candidate(sock)
+                _send_decision(original, epoch, n_2, b"commit", pending.deadline)
+                new_guard = pending.guard
+                if new_guard is not None:
+                    new_guard.pending = None
+                session.switch_to(sock, channel, pending.keys, pending.endpoint, new_guard)
+                pending.status = "done"
+        except (OSError, RecordError, FramingError, MigrationError) as error:
             sock.close()
             with pending.lock:
-                pending.status = "failed"
+                if pending.status != "done":
+                    pending.status = "failed"
             pending.done.set()
-            raise MigrationError(f"could not send RESUME_OK: {error}") from error
-        new_guard = pending.guard
-        if new_guard is not None:
-            new_guard.pending = None  # later connections there are unsolicited
-        session.switch_to(sock, channel, pending.keys, pending.endpoint, new_guard)
-        session.state = SessionState.ESTABLISHED
-        with pending.lock:
-            pending.status = "done"
+            raise MigrationError(f"migration handoff failed: {error}") from error
         self._pending = None
         pending.done.set()
-
-    # Responding side
 
     def handle_mig_req(self, payload: bytes) -> None:
         """Act on a received MIG_REQ: validate, ACK, ratchet, connect and RESUME.
@@ -427,36 +473,38 @@ class Migrator:
         n_2 = prng.new_nonce(session.private_key)
         new_keys = next_keys(keys, session.sid, epoch, n_1, n_2)
         deadline = time.monotonic() + self.attempt_s
-        session.begin_switch()
-        session.state = SessionState.MIGRATING
         sock = None
         try:
-            channel.send(MsgType.MIG_ACK, encode_mig_ack(epoch, n_2))
-            sock = socket.create_connection(endpoint, timeout=self.attempt_s)
+            session.begin_switch()
+            _send_until(channel, MsgType.MIG_ACK, encode_mig_ack(epoch, n_2), deadline)
+            sock = socket.create_connection(endpoint, timeout=_remaining(deadline))
             new_channel = session._new_channel(sock, epoch, new_keys)
-            new_channel.send(MsgType.RESUME, resume_proof(new_keys, _RESUME, session.sid,
-                                                          epoch, n_1, n_2))
-            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            _send_until(new_channel, MsgType.RESUME, resume_proof(
+                new_keys, _RESUME, session.sid, epoch, n_1, n_2), deadline)
+            sock.settimeout(_remaining(deadline))
             msg_type, proof = new_channel.recv()
             expected = resume_proof(new_keys, _RESUME_OK, session.sid, epoch, n_1, n_2)
             if msg_type is not MsgType.RESUME_OK or not hmac.compare_digest(proof, expected):
                 raise MigrationError("bad RESUME_OK")
+            _check_candidate(sock)
+            _send_decision(channel, epoch, n_2, b"ready", deadline)
+            if _recv_decision(channel, epoch, n_2, deadline) != b"commit":
+                raise MigrationError("peer abandoned the migration")
         except (OSError, RecordError, FramingError, MigrationError) as error:
             if sock is not None:
                 sock.close()
-            if not session.closed:
-                session.state = SessionState.ESTABLISHED
+            try:
+                _send_decision(channel, epoch, n_2, b"abort", deadline)
+            except (OSError, RecordError, MigrationError):
+                pass
             session.end_switch()
             raise MigrationError(f"migration to epoch {epoch} failed: {error}") from error
         session.switch_to(sock, new_channel, new_keys, endpoint, None)
-        session.state = SessionState.ESTABLISHED
-        self.migrations += 1
         session._say(f"[mtd] {session.peer_id} moved the chat to a new endpoint (epoch {epoch})")
 
-    # Scheduler (endpoint owner only)
+    # migration scheduling
 
     def start(self) -> None:
-        """Start the scheduled and risk-responsive migration thread."""
         if self._thread is None:
             self._thread = threading.Thread(target=self._schedule, daemon=True)
             self._thread.start()
@@ -503,7 +551,7 @@ class Migrator:
             now = time.monotonic()
             if monitor.should_migrate():
                 reason = "high risk"
-            elif now >= due and self.scheduled:
+            elif now >= due:
                 reason = "scheduled"
             elif current_level == "elevated" and now - last_move >= base / 4:
                 reason = "elevated risk"
