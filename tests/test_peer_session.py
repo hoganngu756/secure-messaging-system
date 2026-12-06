@@ -6,7 +6,8 @@ import time
 import pytest
 
 from client.mtd.migration import (
-    EndpointGuard, MigrationError, _Pending, encode_mig_req, next_keys, resume_proof,
+    EndpointGuard, MigrationError, _Pending, _send_until, encode_mig_req, next_keys,
+    resume_proof,
 )
 from client.mtd.monitor import RiskMonitor
 from client.mtd.pool import EndpointPool
@@ -703,3 +704,23 @@ def test_pool_pick(private_keys):
     assert all(60 < picks.count(e) < 180 for e in endpoints[1:])
     with pytest.raises(ValueError):
         EndpointPool([endpoints[0]]).pick(exclude=endpoints[0])
+
+
+def test_migration_send_leaves_the_shared_socket_timeout_alone():
+    # a reader on the same socket must never inherit a migration deadline
+    ours, theirs = socket.socketpair()
+    key = bytes(32)
+    channel = RecordChannel(ours, send_keys=(key, key), recv_keys=(key, key))
+    send, seen = channel.send, []
+
+    def watch(msg_type, payload):
+        seen.append(ours.gettimeout())
+        send(msg_type, payload)
+
+    channel.send = watch
+    try:
+        _send_until(channel, MsgType.MIG_REQ, b"move", time.monotonic() + 5)
+        assert seen == [None] and ours.gettimeout() is None
+    finally:
+        ours.close()
+        theirs.close()

@@ -106,8 +106,7 @@ class PeerSession:
         self.sock: socket.socket | None = None
         self.channel: RecordChannel | None = None
 
-        mtd = config.get("mtd", {})
-        self.pool = EndpointPool.from_config(config) if "endpoint_pool" in mtd else EndpointPool([])
+        self.pool = EndpointPool.from_config(config)
         self.monitor = RiskMonitor(config)
         self.migrator = Migrator(self, self.pool, config)
         self.guard: EndpointGuard | None = None
@@ -282,7 +281,7 @@ class PeerSession:
             self.channel = self._new_channel(sock, 0)
             self.state = SessionState.ESTABLISHED
             self._attempt_sock = None
-            if self.role == "b" and listener is not None and self.config["mtd"].get("enabled", True):
+            if self.role == "b" and listener is not None and self.config["mtd"]["enabled"]:
                 self.guard = EndpointGuard(listener.dup(), self)
                 self.guard.start()
                 self.migrator.start()

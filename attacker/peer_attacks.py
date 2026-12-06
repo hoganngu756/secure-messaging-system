@@ -14,7 +14,7 @@ from common.keys import KeyLoadError, load_private_key
 
 
 class DemoError(Exception):
-    """attack setup failure"""
+    """Raised when an attack demo cannot be set up."""
 
 
 def _demo_sid() -> bytes:
@@ -35,7 +35,7 @@ def _load_keys(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class RecordProxy:
-    """relay and capture attack traffic"""
+    """Relays one connection to a target and captures the traffic."""
 
     def __init__(self, target: Endpoint, on_record: Callable[[bytes], list[bytes]]) -> None:
         self.target = target
@@ -136,7 +136,6 @@ def _bob_receives(bob: PeerSession, timeout: float = 5.0) -> tuple[str, str]:
 
 
 def tamper() -> bool:
-    # test rejection of a modified record
     def flip(record: bytes) -> list[bytes]:
         i = HEADER_LEN + 3
         return [record[:i] + bytes([record[i] ^ 0x01]) + record[i + 1:]]
@@ -153,7 +152,6 @@ def tamper() -> bool:
 
 
 def replay_record() -> bool:
-    # test rejection of a replayed record
     alice, bob, proxy = _session_through_proxy(lambda record: [record])
     try:
         alice.send(b"yes, I agree")
@@ -169,7 +167,6 @@ def replay_record() -> bool:
 
 
 def fabricate() -> bool:
-    # test rejection of a forged record
     alice, bob, proxy = _session_through_proxy(lambda record: [record])
     try:
         body = b"this record was forged"
@@ -184,7 +181,6 @@ def fabricate() -> bool:
 
 
 def sniff() -> bool:
-    # check captured traffic for plaintext
     alice, bob, proxy = _session_through_proxy(lambda record: [record])
     secret = b"the exam answers are in the blue folder"
     try:
@@ -193,11 +189,9 @@ def sniff() -> bool:
         print(f"bob decrypts: {detail}")
         time.sleep(0.2)
         captured = bytes(proxy.captured)
-        record = proxy.records[-1]
-        print(f"the attacker captured {len(captured)} bytes; the chat record on the wire:")
-        print(f"  {record.hex()}")
         found = secret in captured or secret[:8] in captured
-        print("plaintext found in the capture" if found else "no plaintext in the capture")
+        print(f"captured {len(captured)} bytes; "
+              + ("plaintext found" if found else "no plaintext found"))
         return outcome == "ok" and not found
     finally:
         _end(alice, bob, proxy)

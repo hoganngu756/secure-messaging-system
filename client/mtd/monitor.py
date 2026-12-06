@@ -26,6 +26,7 @@ SPREAD = 3.0
 
 
 def level(risk: float, config: dict[str, Any]) -> str:
+    """Return "high", "elevated" or "normal" for a risk score."""
     if risk > config["risk"]["t_high"]:
         return "high"
     if risk >= config["risk"]["t_mid"]:
@@ -46,7 +47,7 @@ class RiskMonitor:
         self.weights = {name: float(risk["weights"].get(name, 0.0)) for name in FEATURES}
         self.t_mid = float(risk["t_mid"])
         self.t_high = float(risk["t_high"])
-        self.required = int(risk.get("high_windows_required", 2))
+        self.required = int(risk["high_windows_required"])
         self._lock = threading.Lock()
         self._window = dict.fromkeys(FEATURES, 0.0)
         self._mean = dict.fromkeys(FEATURES, 0.0)
@@ -65,6 +66,7 @@ class RiskMonitor:
             self._window[feature] += value
 
     def score(self, feature: str, value: float) -> float:
+        """Return how unusual ``value`` is for ``feature``, from 0 to 1."""
         std = max(math.sqrt(self._var[feature]), FLOORS[feature])
         z = (value - self._mean[feature]) / std
         return min(1.0, max(0.0, z / SPREAD))
@@ -93,5 +95,6 @@ class RiskMonitor:
             )
 
     def reset_recent(self) -> None:
+        """Forget recent risk scores, so a new endpoint starts clean."""
         with self._lock:
             self._recent.clear()

@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 from client.mtd.monitor import level
 from client.mtd.pool import EndpointPool
 from common import handshake, kdf, prng
-from common.constants import HEADER_FORMAT, HEADER_LEN, NONCE_LEN, TAG_LEN, Endpoint, MsgType, SessionState
+from common.constants import (
+    HEADER_FORMAT, HEADER_LEN, NONCE_LEN, TAG_LEN, Endpoint, MsgType, SessionState,
+)
 from common.encoding import EncodingError, pack_fields, unpack_fields
 from common.framing import DeadlineSocket, FramingError, recv_exactly
 from common.kdf import SessionKeys
@@ -35,7 +37,7 @@ _RESUME, _RESUME_OK = b"resume", b"resume-ok"
 
 
 class MigrationError(Exception):
-    """migration failure"""
+    """Raised when a migration attempt fails."""
 
 
 def _epoch_bytes(epoch: int) -> bytes:
@@ -53,7 +55,8 @@ def decode_mig_req(payload: bytes) -> tuple[int, Endpoint, bytes]:
         epoch, host, port, nonce = unpack_fields(payload)
         if len(epoch) != EPOCH_LEN or len(port) != PORT_LEN or len(nonce) != NONCE_LEN:
             raise MigrationError("malformed MIG_REQ")
-        return int.from_bytes(epoch, "big"), (host.decode("ascii"), int.from_bytes(port, "big")), nonce
+        endpoint = (host.decode("ascii"), int.from_bytes(port, "big"))
+        return int.from_bytes(epoch, "big"), endpoint, nonce
     except (ValueError, EncodingError, UnicodeError) as error:
         raise MigrationError(f"malformed MIG_REQ: {error}") from error
 
@@ -92,15 +95,14 @@ def _remaining(deadline: float) -> float:
 
 def _send_until(channel: RecordChannel, msg_type: MsgType, payload: bytes,
                 deadline: float) -> None:
-    # bound a migration send by the attempt deadline
-    channel.sock.settimeout(_remaining(deadline))
+    # bound a migration send by the attempt deadline without touching the socket timeout
     try:
-        channel.send(msg_type, payload)
-    finally:
-        try:
-            channel.sock.settimeout(None)
-        except OSError:
-            pass
+        _, writable, _ = select.select([], [channel.sock], [], _remaining(deadline))
+    except (OSError, ValueError) as error:
+        raise MigrationError("channel closed during migration") from error
+    if not writable:
+        raise MigrationError("migration deadline expired")
+    channel.send(msg_type, payload)
 
 
 def _send_decision(channel: RecordChannel, epoch: int, nonce: bytes, decision: bytes,
@@ -173,7 +175,7 @@ class _Pending:
 
 
 class EndpointGuard:
-    """monitor the exposed chat endpoint"""
+    """Watches the exposed chat endpoint and accepts only a valid RESUME."""
 
     def __init__(self, listener: socket.socket, session: "PeerSession",
                  pending: _Pending | None = None) -> None:
@@ -279,13 +281,12 @@ class Migrator:
       2. The peer replies MIG_ACK with its own nonce.
       3. Both ratchet K(e+1) = HMAC(K(e), epoch, both nonces).
       4. The peer connects to E' and sends RESUME (an HMAC proof of K(e+1)).
-      5. The sender verifies it and replies RESUME_OK; both switch to the new
-         endpoint and epoch.
+      5. The sender verifies it and replies RESUME_OK.
+      6. Over the old channel, the peer sends ready and the sender replies
+         commit; both then switch to the new endpoint and epoch.
 
     If the attempt does not complete within 5 s (migration_attempt_s), the old
     endpoint and epoch are left unchanged.
-
-    small addition: ready and commit over the old channel before switching
     """
 
     def __init__(self, session: "PeerSession", pool: EndpointPool, config: dict[str, Any]) -> None:
@@ -293,8 +294,8 @@ class Migrator:
         self.pool = pool
         self.config = config
         mtd = config["mtd"]
-        self.cooldown_s = float(mtd.get("cooldown_s", 10))
-        self.max_per_minute = int(mtd.get("max_migrations_per_minute", 4))
+        self.cooldown_s = float(mtd["cooldown_s"])
+        self.max_per_minute = int(mtd["max_migrations_per_minute"])
         self.attempt_s = float(config["timeouts"]["migration_attempt_s"])
         self._attempts: deque[float] = deque()
         self._lock = threading.Lock()
@@ -418,7 +419,8 @@ class Migrator:
             pending.keys = next_keys(keys, session.sid, epoch, pending.n_1, n_2)
             pending.keys_ready.set()
         try:
-            sock, channel = pending.arrived.get(timeout=max(0.0, pending.deadline - time.monotonic()))
+            wait = max(0.0, pending.deadline - time.monotonic())
+            sock, channel = pending.arrived.get(timeout=wait)
         except queue.Empty:
             raise MigrationError("no RESUME arrived at the new endpoint") from None
         with pending.lock:
@@ -520,16 +522,16 @@ class Migrator:
 
     def _interval(self) -> float:
         mtd = self.config["mtd"]
-        base = float(mtd.get("migration_interval_s", 60))
-        jitter = float(mtd.get("migration_jitter_s", 0))
+        base = float(mtd["migration_interval_s"])
+        jitter = float(mtd["migration_jitter_s"])
         fraction = int.from_bytes(prng.whitened_bytes(4, self.session.private_key), "big") / 2**32
         return max(1.0, base + (2 * fraction - 1) * jitter)
 
     def _schedule(self) -> None:
         session = self.session
         monitor = session.monitor
-        window = float(self.config["risk"].get("window_s", 1))
-        base = float(self.config["mtd"].get("migration_interval_s", 60))
+        window = float(self.config["risk"]["window_s"])
+        base = float(self.config["mtd"]["migration_interval_s"])
         last_move = time.monotonic()
         due = last_move + self._interval()
         previous_level = "normal"

@@ -291,13 +291,13 @@ def replay_record() -> int:
 
 
 def fabricate() -> int:
-    """check rejection of a forged chat record"""
+    """Inject a forged record; the receiver must reject its tag."""
     return _peer_demo(peer_attacks.fabricate, "bob refused the forged record",
                       "bob accepted a forged record")
 
 
 def sniff() -> int:
-    """check captured traffic for plaintext"""
+    """Capture a chat on the wire; it must contain no plaintext."""
     return _peer_demo(peer_attacks.sniff, "the capture held no plaintext",
                       "plaintext was visible on the wire")
 
